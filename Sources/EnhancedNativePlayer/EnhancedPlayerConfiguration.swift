@@ -4,10 +4,10 @@ import Logging
 public struct EnhancedPlayerConfiguration: Sendable {
     /// `hls_time`: the target segment duration. Segments are cut on keyframes, so
     /// actual durations follow ffmpeg's hls muxer around this target.
-    public var segmentDuration: Double = 6
+    public var segmentDuration: Double = 4
     /// How many segments a remux may run ahead of the newest request before it
-    /// pauses. A request further ahead than this restarts the remux there.
-    public var segmentsAhead: Int = 3
+    /// pauses. A jump ahead past the segment being made restarts the remux there.
+    public var segmentsAhead: Int = 5
     /// Headers sent with every range request to the source (auth tokens, ...).
     public var httpHeaders: [String: String] = [:]
     /// Where segments and source blocks are cached. Defaults to the Caches directory.

@@ -3,22 +3,19 @@ import EPLibavformat
 import EPLibavutil
 import Foundation
 
-/// Opens a demuxer for one audio track, positioned so that segment `start` can be
-/// produced: a second before the segment's start, so the packet (or decoded sample)
-/// straddling the boundary is read, and decoders are warmed up by the time they
-/// reach it. Anything before the boundary is dropped by the caller.
+/// Opens a demuxer for one audio track at the keyframe segment `start` begins with, the
+/// same place the video remux reads from, so after a seek both read one stretch of the file.
+/// Going back further for a packet stored ahead of that keyframe would mean a whole keyframe
+/// interval more to download before anything plays: a run that seeked may lack the first
+/// few packets of its first segment instead. Anything before the boundary is dropped by the caller.
 func openAudioDemuxer(context: RemuxContext, track: AudioTrack, start: Int, token: CancellationToken) throws -> Demuxer {
     let demuxer = try Demuxer(file: context.file, token: token, findStreamInfo: false, role: .playback)
     demuxer.discardAll(except: [track.streamIndex])
     if start > 0 {
-        let video = context.media.video
-        let first = context.presentationStart(of: 0)
-        let boundary = context.presentationStart(of: start)
-        let target = max(first, boundary - Rational.microseconds.rescale(1_000_000, to: video.timeBase))
         // Seek on the video stream by name, since its index is the keyframe index. Stream
         // -1 would pick this demuxer's only undiscarded stream, the audio, which has no
         // Matroska Cues, and libavformat would then read the file from the start to get there.
-        try demuxer.seek(stream: video.streamIndex, timestamp: target)
+        try demuxer.seek(stream: context.media.video.streamIndex, timestamp: context.plan.segments[start].start)
     }
     return demuxer
 }

@@ -36,7 +36,11 @@ struct VideoProducer: SegmentProducer {
         let offset = context.timeline.offset(in: inTB)
 
         // Matroska stores presentation times only; decode times are assigned per segment.
-        let assigner: DecodeTimestampAssigner? = usesDTS ? nil : DecodeTimestampAssigner(shift: Int64(max(video.reorderDepth, 2)) * video.frameDuration)
+        let assigner: DecodeTimestampAssigner? = usesDTS ? nil : DecodeTimestampAssigner(
+            shift: Int64(max(video.reorderDepth, 2)) * video.frameDuration,
+            // HEVC always states its depth. H.264 may not, and then it is a guess from the frames probed.
+            window: video.codec == .hevc ? min(max(video.reorderDepth, 4), 16) : 16
+        )
 
         func emit(_ packet: Packet, segment: Int) throws {
             if packet.pts != FF.noPTS { packet.pts = inTB.rescale(packet.pts + offset, to: outTB) }
@@ -119,14 +123,16 @@ struct VideoProducer: SegmentProducer {
 final class DecodeTimestampAssigner {
     private let shift: Int64
     /// Packets held back to find the smallest pts among them. H.264 and HEVC let at most 16
-    /// pictures precede another in decode order and follow it in output order. Each one held
+    /// pictures precede another in decode order and follow it in output order, and a stream
+    /// that states its reorder depth no more than that. Each one held
     /// delays a segment's first fragment by a frame.
-    private let window = 16
+    private let window: Int
     private var queue: [(Packet, Int)] = []
     private var sortedPTS: [Int64] = []
 
-    init(shift: Int64) {
+    init(shift: Int64, window: Int = 16) {
         self.shift = shift
+        self.window = window
     }
 
     func push(_ packet: Packet, segment: Int) -> [(Packet, Int)] {

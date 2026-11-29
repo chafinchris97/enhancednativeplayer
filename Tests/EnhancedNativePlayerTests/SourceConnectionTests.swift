@@ -122,6 +122,29 @@ struct SourceConnectionTests {
         #expect(server.connections == 3)
     }
 
+    @Test func aSeekSkipsWhatItJumpedOver() async throws {
+        let server = try await KeepAliveServer(file: file)
+        defer { server.stop() }
+        let remote = try await openFile(server)
+        defer { remote.close() }
+        let reader = remote.makeReader(role: .playback)
+        defer { remote.closeReader(reader) }
+        // The connection that learned the length waits ahead of playback.
+        _ = try remote.block(0, for: reader, token: CancellationToken())
+        let before = server.requests
+        remote.playbackSeeked(toSegment: 5)
+        // In reach of it while playing on, too far to read through after a seek.
+        let data = try remote.block(30, for: reader, token: CancellationToken())
+        #expect(data == file[30 * blockSize..<31 * blockSize])
+        #expect(server.requests == before + 1)
+        // The video and audio runs read one stretch: the second waits on the first's connection.
+        remote.playbackSeeked(toSegment: 5)
+        let other = remote.makeReader(role: .playback)
+        defer { remote.closeReader(other) }
+        _ = try remote.block(34, for: other, token: CancellationToken())
+        #expect(server.requests == before + 1)
+    }
+
     // MARK: - Helpers
 
     private let blockSize = 64 << 10

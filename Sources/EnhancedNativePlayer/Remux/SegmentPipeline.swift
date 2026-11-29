@@ -52,9 +52,9 @@ final class RemuxRun: @unchecked Sendable {
 ///
 /// - A request for a segment that is ready or being written is answered from its file,
 ///   as it grows if need be; the file is deleted once all of it is sent.
-/// - A request within `segmentsAhead` of the segment being written waits for it to
-///   begin, and moves the window so a paused run resumes.
-/// - Anything else (a seek past the window, a segment already sent, a different
+/// - A request for the segment after the newest requested one, or one the run is about to
+///   begin, waits for it and moves the window so a paused run resumes.
+/// - Anything else (a seek past what is made, a segment already sent, a different
 ///   audio track) stops the run, deletes its segments and starts a new run there.
 final class SegmentPipeline: @unchecked Sendable {
     private struct Waiter {
@@ -268,7 +268,10 @@ final class SegmentPipeline: @unchecked Sendable {
 
     private func needsRestart(for index: Int) -> Bool {
         guard run != nil, !runEnded, runError == nil else { return true }
-        return index < producing || index > producing + segmentsAhead
+        if index < producing { return true }
+        // A jump: what lies between would be downloaded and remuxed before the first byte of
+        // what was asked for. Restarting skips it, and reads what is already cached of the rest.
+        return index > producing && index > latest + 1
     }
 
     private func advance(to index: Int) {

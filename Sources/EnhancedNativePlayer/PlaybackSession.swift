@@ -491,6 +491,7 @@ final class PlaybackSessionCore: Sendable {
         self.subtitleCues = subtitleCues
         let grid = context.subtitleGrid
         let onSeek: @Sendable (Int) -> Void = { segment in
+            context.file.playbackSeeked(toSegment: segment)
             guard context.plan.segments.indices.contains(segment), grid.count > 0 else { return }
             let current = min(Int(context.plan.segments[segment].runtimeTicks / SubtitleGrid.segmentTicks), grid.count - 1)
             Task { await subtitleCues.cancelLoads(outside: max(0, current - 1)...(current + 6)) }
@@ -535,7 +536,8 @@ final class PlaybackSessionCore: Sendable {
                 case .copy: return AudioCopyProducer(context: context, track: audio)
                 case .flac: return FLACTranscodeProducer(context: context, track: audio)
                 }
-            }
+            },
+            onSeek: { context.file.playbackSeeked(toSegment: $0) }
         )
     }
 

@@ -73,6 +73,9 @@ final class RemoteFile: @unchecked Sendable {
     private let firstReadAhead = 2
     /// A block this close past a connection's position is waited for on it.
     private let reach = 16
+    /// The same for a connection from before a seek. What lies between is skipped now, so it
+    /// is worth reading through only if that is quicker than a new connection's first byte.
+    private let seekReach = 3
     /// Blocks a playback reader reads on its own connection before it becomes the prefetcher.
     private let handOver = 4
     /// A connection paused this long is closed; it opens again when a reader needs it.
@@ -131,6 +134,8 @@ final class RemoteFile: @unchecked Sendable {
         var waiters = 0
         var pausedAt: ContinuousClock.Instant?
         var retired = false
+        /// The seek it was opened after; older than `seekEpoch` when a later one left its place.
+        var epoch = 0
 
         init(name: String, maxAhead: Int, ramps: Bool, bounded: Bool = false) {
             self.name = name
@@ -158,6 +163,9 @@ final class RemoteFile: @unchecked Sendable {
     /// `open` made to learn the length, which reads the start of the file for the probe.
     private var fetches: [Fetch]
     private var nextReader = 0
+    /// How many seeks there have been, and the segment the last one went to.
+    private var seekEpoch = 0
+    private var seekSegment: Int?
 
     private init(url: URL, length: Int64, blockSize: Int, headers: [String: String], directory: URL, diskBudget: Int64, queue: DispatchQueue, logger: Logger) {
         self.url = url
@@ -285,6 +293,7 @@ final class RemoteFile: @unchecked Sendable {
                         : "moved the \(fetch.name) connection from block \(fetch.position)"
                 }
                 move(fetch, to: index, demand: index)
+                closeLeftBehind(by: reader)
             }
             if fetch !== waitingOn {
                 waitingOn?.waiters -= 1
@@ -329,7 +338,30 @@ final class RemoteFile: @unchecked Sendable {
         try? FileManager.default.removeItem(at: directory)
     }
 
+    /// Playback moved to another segment: once a playback reader opens a connection there,
+    /// those reading on where it was are closed. Each would share the link with what the
+    /// player waits for. The video and the audio run both say so for the one seek.
+    func playbackSeeked(toSegment segment: Int) {
+        condition.lock()
+        defer { condition.unlock() }
+        guard seekSegment != segment else { return }
+        seekSegment = segment
+        seekEpoch += 1
+        // Readers of runs the seek ended are waiting.
+        condition.broadcast()
+    }
+
     // MARK: - Where connections read (condition locked)
+
+    /// Closes the connections playback opened before the last seek, which another place is read from now.
+    private func closeLeftBehind(by reader: Reader) {
+        guard reader.role == .playback else { return }
+        for fetch in fetches where fetch !== reader.fetch && !fetch.bounded && fetch.epoch < seekEpoch && fetch.connection != nil {
+            logger.debug("Source connection \(fetch.name) at block \(fetch.position) closed: playback seeked")
+            closeConnection(fetch)
+            fetch.demand = -1
+        }
+    }
 
     private func isCached(_ index: Int) -> Bool {
         memory[index] != nil || disk[index] != nil
@@ -351,7 +383,8 @@ final class RemoteFile: @unchecked Sendable {
 
     /// Whether a reader wanting `index` should wait on this connection.
     private func isBringing(_ fetch: Fetch, _ index: Int) -> Bool {
-        !fetch.retired && fetch.demand >= 0 && index >= fetch.position && index <= fetch.position + reach
+        !fetch.retired && fetch.demand >= 0 && index >= fetch.position
+            && index <= fetch.position + (fetch.epoch < seekEpoch ? seekReach : reach)
     }
 
     /// A reader got block `index` from the cache. The next block it lacks, if close, should
@@ -408,6 +441,7 @@ final class RemoteFile: @unchecked Sendable {
         fetch.position = index
         fetch.runStart = index
         fetch.demand = demand
+        fetch.epoch = seekEpoch
         fetch.attempt = 0
         resume(fetch)
     }
