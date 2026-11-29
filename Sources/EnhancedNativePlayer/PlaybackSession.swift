@@ -437,6 +437,8 @@ final class EnhancedPlaybackSession: Sendable {
 
     /// Stops the server and the remux, and deletes every segment and cached block.
     func stop() async {
+        // First: the server waits for responses, and those wait for segments.
+        core.stopSegments()
         await server.stop()
         core.shutdown()
     }
@@ -674,9 +676,14 @@ final class PlaybackSessionCore: Sendable {
     private func serve(_ index: Int, track: Int, from pipeline: SegmentPipeline, audio: Bool, hold: (@Sendable () async -> Void)? = nil) async throws -> Response {
         async let file = pipeline.segment(index, track: track)
         if let hold { await hold() }
-        let url = try await file
-        return try Response.segment(url, audio: audio) { delivered in
-            pipeline.didFinishSending(url, segment: index, delivered: delivered)
+        let segment = try await file
+        do {
+            return try Response.segment(segment, audio: audio) { delivered in
+                pipeline.didFinishSending(segment, delivered: delivered)
+            }
+        } catch {
+            pipeline.didFinishSending(segment, delivered: false)
+            throw error
         }
     }
 
@@ -691,11 +698,15 @@ final class PlaybackSessionCore: Sendable {
         }
     }
 
-    func shutdown() {
-        context.token.cancel()
+    func stopSegments() {
         video.stop()
         sdrVideo.stop()
         audio.stop()
+    }
+
+    func shutdown() {
+        context.token.cancel()
+        stopSegments()
         context.file.close()
         directory.remove()
     }

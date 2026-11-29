@@ -749,6 +749,10 @@ public final class EnhancedPlayer {
         removeItemObservers()
         isReady = false
         let item = AVPlayerItem(url: master)
+        // Segments reach AVPlayer at the source's pace, not all at once, and by default it
+        // then holds playback until about 10 s are loaded. The engine itself produces further
+        // ahead than this.
+        item.preferredForwardBufferDuration = 4
         self.item = item
         playsSDRMaster = master == session.sdrMasterPlaylistURL
         appliedMetadata = nil

@@ -24,15 +24,20 @@ final class RemuxRun: @unchecked Sendable {
         self.pipeline = pipeline
     }
 
-    /// Stores a finished segment and hands it to any waiting request.
-    func publish(segment: Int, data: Data) throws {
+    /// Opens `segment` and hands it to any waiting request, which gets its bytes as they
+    /// are written.
+    func begin(segment: Int) throws -> SegmentFile {
         try token.throwIfCancelled()
         guard let pipeline else { throw EnhancedPlayerError.cancelled }
-        let url = directory.appendingPathComponent(pipeline.fileName(segment: segment, track: track))
-        let temporary = url.appendingPathExtension("partial")
-        try data.write(to: temporary)
-        try FileManager.default.moveItem(at: temporary, to: url)
-        pipeline.runDidPublish(self, segment: segment, file: url)
+        let file = try SegmentFile(segment: segment, url: directory.appendingPathComponent(pipeline.fileName(segment: segment, track: track)))
+        try pipeline.runDidBegin(self, file)
+        return file
+    }
+
+    /// Ends a segment whose every byte has been written.
+    func finish(_ file: SegmentFile) throws {
+        try file.finish()
+        pipeline?.runDidFinish(self, file)
     }
 
     /// Blocks while `segment` would be more than `segmentsAhead` past the newest request.
@@ -45,17 +50,28 @@ final class RemuxRun: @unchecked Sendable {
 /// Serves segments of one kind (video, or the selected audio track) and drives the
 /// remux run behind them.
 ///
-/// - A request for a segment that is ready is answered from the cache; the handler
-///   deletes the file once it is sent.
-/// - A request within `segmentsAhead` of the segment being written waits for it, and
-///   moves the window so a paused run resumes.
+/// - A request for a segment that is ready or being written is answered from its file,
+///   as it grows if need be; the file is deleted once all of it is sent.
+/// - A request within `segmentsAhead` of the segment being written waits for it to
+///   begin, and moves the window so a paused run resumes.
 /// - Anything else (a seek past the window, a segment already sent, a different
 ///   audio track) stops the run, deletes its segments and starts a new run there.
 final class SegmentPipeline: @unchecked Sendable {
     private struct Waiter {
         let id: UInt64
         let track: Int
-        let continuation: CheckedContinuation<URL, Error>
+        let continuation: CheckedContinuation<SegmentFile, Error>
+    }
+
+    /// A segment of the current run, from its first fragment until it has been sent.
+    private final class Entry {
+        let file: SegmentFile
+        /// The responses it is being sent in.
+        var responses = 0
+        /// A response has sent all of it.
+        var delivered = false
+
+        init(file: SegmentFile) { self.file = file }
     }
 
     let name: String
@@ -76,7 +92,7 @@ final class SegmentPipeline: @unchecked Sendable {
     private var latest = -1
     private var runEnded = false
     private var runError: Error?
-    private var ready: [Int: URL] = [:]
+    private var entries: [Int: Entry] = [:]
     private var waiters: [Int: [Waiter]] = [:]
     private var nextID: UInt64 = 0
     private var stopped = false
@@ -105,13 +121,13 @@ final class SegmentPipeline: @unchecked Sendable {
 
     func fileName(segment: Int, track: Int) -> String { fileNamer(segment, track) }
 
-    /// Returns the file for `segment`, starting or restarting the remux as needed.
-    /// The caller sends it and then calls `didSend(_:)`.
-    func segment(_ index: Int, track requestedTrack: Int = 0) async throws -> URL {
+    /// Returns the file for `segment` once its first bytes are on their way, starting or
+    /// restarting the remux as needed. The caller sends it and then calls `didFinishSending`.
+    func segment(_ index: Int, track requestedTrack: Int = 0) async throws -> SegmentFile {
         guard index >= 0, index < segmentCount else { throw EnhancedPlayerError.segmentOutOfRange(index) }
         let waiterID = nextWaiterID()
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<SegmentFile, Error>) in
                 condition.lock()
                 defer { condition.unlock() }
                 if stopped {
@@ -121,9 +137,10 @@ final class SegmentPipeline: @unchecked Sendable {
                 if run != nil, requestedTrack != track {
                     logger.notice("\(name): track \(track) → \(requestedTrack), restarting at \(index)")
                     restart(at: index, track: requestedTrack)
-                } else if let url = ready.removeValue(forKey: index) {
+                } else if let entry = entries[index] {
                     advance(to: index)
-                    continuation.resume(returning: url)
+                    entry.responses += 1
+                    continuation.resume(returning: entry.file)
                     return
                 } else if needsRestart(for: index) {
                     logger.notice("\(name): segment \(index) is outside the window (producing \(producing)), restarting")
@@ -151,19 +168,18 @@ final class SegmentPipeline: @unchecked Sendable {
     }
 
     /// A segment response ended. Once the player has the bytes the file is deleted;
-    /// if the send broke off, the segment goes back to the cache for the retry.
-    func didFinishSending(_ url: URL, segment: Int, delivered: Bool) {
-        if !delivered {
-            condition.lock()
-            let current = run.map { url.deletingLastPathComponent().standardizedFileURL == $0.directory.standardizedFileURL } ?? false
-            if current, !stopped, ready[segment] == nil, FileManager.default.fileExists(atPath: url.path) {
-                ready[segment] = url
-                condition.unlock()
-                return
-            }
-            condition.unlock()
+    /// if the send broke off, the segment stays for the retry.
+    func didFinishSending(_ file: SegmentFile, delivered: Bool) {
+        condition.lock()
+        let entry = entries[file.segment].flatMap { $0.file === file ? $0 : nil }
+        if let entry {
+            entry.responses -= 1
+            if delivered { entry.delivered = true }
+            discardIfDone(entry)
         }
-        try? FileManager.default.removeItem(at: url)
+        condition.unlock()
+        // Not this run's any more: a seek replaced it, and its files went with it.
+        if entry == nil { file.discard() }
     }
 
     func stop() {
@@ -171,8 +187,7 @@ final class SegmentPipeline: @unchecked Sendable {
         stopped = true
         run?.token.cancel()
         run = nil
-        for url in ready.values { try? FileManager.default.removeItem(at: url) }
-        ready.removeAll()
+        discardEntries()
         let pending = waiters.values.flatMap { $0 }
         waiters.removeAll()
         condition.broadcast()
@@ -182,22 +197,35 @@ final class SegmentPipeline: @unchecked Sendable {
 
     // MARK: - Called by runs (run thread)
 
-    fileprivate func runDidPublish(_ run: RemuxRun, segment: Int, file: URL) {
+    fileprivate func runDidBegin(_ run: RemuxRun, _ file: SegmentFile) throws {
         condition.lock()
-        guard run.id == self.run?.id else {
+        guard run.id == self.run?.id, !stopped else {
             condition.unlock()
-            try? FileManager.default.removeItem(at: file)
+            file.discard()
+            throw EnhancedPlayerError.cancelled
+        }
+        let entry = Entry(file: file)
+        entries[file.segment] = entry
+        producing = file.segment
+        let pending = waiters.removeValue(forKey: file.segment) ?? []
+        entry.responses = pending.count
+        condition.unlock()
+        // Duplicate requests for one segment share the file.
+        pending.forEach { $0.continuation.resume(returning: file) }
+    }
+
+    fileprivate func runDidFinish(_ run: RemuxRun, _ file: SegmentFile) {
+        condition.lock()
+        guard run.id == self.run?.id, let entry = entries[file.segment], entry.file === file else {
+            condition.unlock()
+            file.discard()
             return
         }
-        producing = segment + 1
-        let pending = waiters.removeValue(forKey: segment) ?? []
-        if pending.isEmpty { ready[segment] = file }
+        producing = file.segment + 1
+        discardIfDone(entry)
         condition.broadcast()
         condition.unlock()
-        logger.debug("\(name): segment \(segment) ready")
-        // Duplicate requests for one segment share the file; the first send deletes it,
-        // and an open file stays readable after unlink.
-        pending.forEach { $0.continuation.resume(returning: file) }
+        logger.debug("\(name): segment \(file.segment) ready")
     }
 
     fileprivate func waitForWindow(_ run: RemuxRun, segment: Int) throws {
@@ -222,6 +250,11 @@ final class SegmentPipeline: @unchecked Sendable {
             // Nothing will produce the segments still awaited from this run.
             failed = waiters.values.flatMap { $0 }
             waiters.removeAll()
+            // A segment it broke off in ends its responses short, so the player asks again.
+            for (segment, entry) in entries where entry.file.finishedSize == nil {
+                entry.file.discard()
+                entries[segment] = nil
+            }
         } else {
             try? FileManager.default.removeItem(at: run.directory)
         }
@@ -241,17 +274,28 @@ final class SegmentPipeline: @unchecked Sendable {
     private func advance(to index: Int) {
         latest = max(latest, index)
         // Segments the player skipped over are stale; keep one behind for out-of-order fetches.
-        for (segment, url) in ready where segment < index - 1 {
-            try? FileManager.default.removeItem(at: url)
-            ready[segment] = nil
+        for (segment, entry) in entries where segment < index - 1 && entry.responses == 0 && entry.file.finishedSize != nil {
+            entry.file.discard()
+            entries[segment] = nil
         }
         condition.broadcast()
     }
 
+    /// Deletes a segment that has been sent and that no other response is reading.
+    private func discardIfDone(_ entry: Entry) {
+        guard entry.delivered, entry.responses == 0, entry.file.finishedSize != nil else { return }
+        entry.file.discard()
+        entries[entry.file.segment] = nil
+    }
+
+    private func discardEntries() {
+        entries.values.forEach { $0.file.discard() }
+        entries.removeAll()
+    }
+
     private func restart(at index: Int, track newTrack: Int) {
         run?.token.cancel()
-        for url in ready.values { try? FileManager.default.removeItem(at: url) }
-        ready.removeAll()
+        discardEntries()
 
         // Requests that the new run will not answer are failed now.
         var keep: [Int: [Waiter]] = [:]

@@ -532,23 +532,38 @@ struct EndToEndTests {
         timestamp.split(separator: ":").reduce(0) { $0 * 60 + Double($1)! }
     }
 
-    /// tfdt and the trun sample durations of a one-fragment segment.
+    /// Each fragment's tfdt and trun sample durations.
     static func timing(_ data: Data) -> [UInt64] {
         let bytes = [UInt8](data)
         func u32(_ i: Int) -> UInt64 { UInt64(bytes[i]) << 24 | UInt64(bytes[i + 1]) << 16 | UInt64(bytes[i + 2]) << 8 | UInt64(bytes[i + 3]) }
-        func find(_ tag: String) -> Int? {
-            let t = Array(tag.utf8)
-            return bytes.indices.dropLast(4).first { bytes[$0] == t[0] && bytes[$0 + 1] == t[1] && bytes[$0 + 2] == t[2] && bytes[$0 + 3] == t[3] }.map { $0 - 4 }
+        func visit(_ range: Range<Int>, _ box: (String, Int, Range<Int>) -> Void) {
+            var start = range.lowerBound
+            while start + 8 <= range.upperBound {
+                let size = Int(u32(start))
+                guard size >= 8, start + size <= range.upperBound else { return }
+                box(String(decoding: bytes[start + 4..<start + 8], as: UTF8.self), start, start + 8..<start + size)
+                start += size
+            }
         }
-        guard let tfdt = find("tfdt"), let trun = find("trun") else { return [] }
-        var result = [bytes[tfdt + 8] == 1 ? u32(tfdt + 12) << 32 | u32(tfdt + 16) : u32(tfdt + 12)]
-        let flags = Int(u32(trun + 8) & 0xFFFFFF)
-        let count = Int(u32(trun + 12))
-        var offset = trun + 16 + (flags & 1 != 0 ? 4 : 0) + (flags & 4 != 0 ? 4 : 0)
-        for _ in 0..<count {
-            if flags & 0x100 != 0 { result.append(u32(offset)); offset += 4 }
-            for bit in [0x200, 0x400, 0x800] where flags & bit != 0 { offset += 4 }
+        var result: [UInt64] = []
+        func read(_ type: String, _ box: Int, _ body: Range<Int>) {
+            switch type {
+            case "moof", "traf":
+                visit(body, read)
+            case "tfdt":
+                result.append(bytes[box + 8] == 1 ? u32(box + 12) << 32 | u32(box + 16) : u32(box + 12))
+            case "trun":
+                let flags = Int(u32(box + 8) & 0xFFFFFF)
+                var offset = box + 16 + (flags & 1 != 0 ? 4 : 0) + (flags & 4 != 0 ? 4 : 0)
+                for _ in 0..<u32(box + 12) {
+                    if flags & 0x100 != 0 { result.append(u32(offset)); offset += 4 }
+                    for bit in [0x200, 0x400, 0x800] where flags & bit != 0 { offset += 4 }
+                }
+            default:
+                break
+            }
         }
+        visit(0..<bytes.count, read)
         return result
     }
 

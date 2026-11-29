@@ -95,10 +95,12 @@ struct HTTPListenerTests {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("enp-http-\(UUID().uuidString).mp4")
         defer { try? FileManager.default.removeItem(at: file) }
         let contents = Data((0..<(3 << 20) + 12345).map { UInt8(truncatingIfNeeded: $0 &* 31) })
-        try contents.write(to: file)
         let delivered = Mutex<[Bool]>([])
+        let segment = try SegmentFile(segment: 0, url: file)
+        try segment.append(contents)
+        try segment.finish()
         let server = try listener { _ in
-            (try? Response.segment(file, audio: false) { ok in delivered.withLock { $0.append(ok) } }) ?? Response(status: .internalServerError)
+            (try? Response.segment(segment, audio: false) { ok in delivered.withLock { $0.append(ok) } }) ?? Response(status: .internalServerError)
         }
         let port = try await server.start()
         let (data, response) = try await Self.session.data(from: URL(string: "http://127.0.0.1:\(port)/video_0.mp4")!)
@@ -109,6 +111,47 @@ struct HTTPListenerTests {
         #expect(data == contents)
         await server.shutdownAndWait()
         #expect(delivered.withLock { $0 } == [true])
+    }
+
+    /// The first bytes of a segment arrive while the rest isn't written yet.
+    @Test func sendsASegmentAsItIsWritten() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("enp-http-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let segment = try SegmentFile(segment: 0, url: url)
+        let delivered = Mutex<[Bool]>([])
+        let server = try listener { _ in
+            (try? Response.segment(segment, audio: false) { ok in delivered.withLock { $0.append(ok) } }) ?? Response(status: .internalServerError)
+        }
+        let port = try await server.start()
+        try segment.append(Data(repeating: 1, count: 100))
+        let (bytes, response) = try await Self.session.bytes(from: URL(string: "http://127.0.0.1:\(port)/video_0.mp4")!)
+        #expect((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Length") == nil)
+        #expect(segment.finishedSize == nil)
+        try segment.append(Data(repeating: 2, count: (2 << 20) + 7))
+        try segment.finish()
+        var received = Data()
+        for try await byte in bytes { received.append(byte) }
+        #expect(received == Data(repeating: 1, count: 100) + Data(repeating: 2, count: (2 << 20) + 7))
+        await server.shutdownAndWait()
+        #expect(delivered.withLock { $0 } == [true])
+    }
+
+    /// A segment that won't be completed must not pass for a whole one.
+    @Test func anAbandonedSegmentBreaksOffItsResponse() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("enp-http-\(UUID().uuidString).mp4")
+        let segment = try SegmentFile(segment: 0, url: url)
+        let delivered = Mutex<[Bool]>([])
+        let server = try listener { _ in
+            (try? Response.segment(segment, audio: false) { ok in delivered.withLock { $0.append(ok) } }) ?? Response(status: .internalServerError)
+        }
+        let port = try await server.start()
+        try segment.append(Data(repeating: 1, count: 100))
+        let (bytes, _) = try await Self.session.bytes(from: URL(string: "http://127.0.0.1:\(port)/video_0.mp4")!)
+        segment.discard()
+        await #expect(throws: (any Error).self) { for try await _ in bytes {} }
+        await server.shutdownAndWait()
+        #expect(delivered.withLock { $0 } == [false])
+        #expect(!FileManager.default.fileExists(atPath: url.appendingPathExtension("partial").path))
     }
 
     @Test func answersConnectionsSideBySide() async throws {

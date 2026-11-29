@@ -4,7 +4,10 @@ import Foundation
 /// fMP4 writer and cuts a segment whenever the segment index changes.
 ///
 /// Packets are held back by one so each one's duration is the distance to the next
-/// packet's dts. The last sample of a segment therefore ends exactly where the first
+/// packet's dts. A segment goes out as a fragment about every half second, each published
+/// as it is written, so the player gets a segment's start without waiting for its end. The
+/// fragments are cut by the segment's own decode times, so they are the same from any run.
+/// The last sample of a segment therefore ends exactly where the first
 /// sample of the next segment starts, instead of relying on container durations.
 ///
 /// Every segment from the run's start to the end of the plan is published, empty where
@@ -19,6 +22,12 @@ final class SegmentEmitter {
     private var lastDTS = Int64.min
     private var wroteInit = false
     private var lastPublished: Int?
+    /// The segment being written, once its first fragment is out.
+    private var open: SegmentFile?
+    /// The decode time the current fragment starts at.
+    private var fragmentStart: Int64?
+    private var fragments = 0
+    private static let fragmentSeconds = 0.5
 
     init(writer: FragmentedMP4Writer, run: RemuxRun, segmentCount: Int) {
         self.writer = writer
@@ -40,6 +49,8 @@ final class SegmentEmitter {
             if segment != previousSegment {
                 try finish(previousSegment, next: segment)
                 try run.waitForWindow(before: segment)
+            } else if let start = fragmentStart, timeBase.seconds(packet.dts - start) >= Self.fragmentSeconds {
+                try writeFragment(segment)
             }
         } else {
             try publishEmpty(run.startSegment..<segment)
@@ -62,6 +73,7 @@ final class SegmentEmitter {
 
     private func write(_ packet: Packet) throws {
         try writer.write(packet)
+        if fragmentStart == nil { fragmentStart = packet.dts }
         if !wroteInit {
             // The first flush with delay_moov emits ftyp+moov only. The init segment is
             // served from InitSegmentBuilder, so this copy is dropped.
@@ -71,28 +83,46 @@ final class SegmentEmitter {
     }
 
     private func finish(_ segment: Int, next: Int?) throws {
-        var fragment = try writer.flush()
-        Self.setSequenceNumber(&fragment, UInt32(segment + 1))
-        var data = FragmentedMP4Writer.styp
-        data.append(fragment)
-        try run.publish(segment: segment, data: data)
+        try writeFragment(segment)
+        if let open { try run.finish(open) }
+        open = nil
+        fragments = 0
         lastPublished = segment
         // A gap in the input longer than a segment leaves segments without samples.
         // Publish them empty so requests for them do not hang.
         if let next { try publishEmpty((segment + 1)..<next) }
     }
 
+    /// Closes the fragment and appends it to the segment, which the first one opens.
+    private func writeFragment(_ segment: Int) throws {
+        var fragment = try writer.flush()
+        Self.setSequenceNumber(&fragment, UInt32(truncatingIfNeeded: (segment + 1) << Self.sequenceBits + min(fragments, 1 << Self.sequenceBits - 1)))
+        fragments += 1
+        fragmentStart = nil
+        if let open {
+            try open.append(fragment)
+        } else {
+            let file = try run.begin(segment: segment)
+            open = file
+            try file.append(FragmentedMP4Writer.styp + fragment)
+        }
+    }
+
     private func publishEmpty(_ segments: Range<Int>) throws {
         for empty in segments {
             try run.waitForWindow(before: empty)
-            try run.publish(segment: empty, data: FragmentedMP4Writer.styp)
+            let file = try run.begin(segment: empty)
+            try file.append(FragmentedMP4Writer.styp)
+            try run.finish(file)
             lastPublished = empty
         }
     }
 
     /// movenc numbers fragments from 1 in each muxer, so a run that started at segment k
-    /// would restart the count. Pin `mfhd.sequence_number` to the segment number instead,
-    /// which is what a run from the start writes and keeps it increasing across restarts.
+    /// would restart the count. Pin `mfhd.sequence_number` to the segment number and the
+    /// fragment's place in it instead, the same from any run and increasing across restarts.
+    private static let sequenceBits = 10
+
     static func setSequenceNumber(_ fragment: inout Data, _ number: UInt32) {
         // moof header (8) → mfhd header (8) + version/flags (4) → sequence_number
         guard fragment.count >= 24,

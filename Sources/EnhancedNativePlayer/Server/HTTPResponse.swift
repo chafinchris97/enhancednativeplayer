@@ -21,10 +21,17 @@ struct Response: Sendable {
         /// `completion` is called exactly once, with whether every byte was handed to the socket.
         case file(FileHandle, size: Int, completion: @Sendable (Bool) -> Void)
 
-        var count: Int {
+        /// A segment still being written, sent chunked as it grows. If it is abandoned the
+        /// connection closes without the final chunk, so the client can't take what it has
+        /// for the whole. `completion` as for `file`.
+        case growing(SegmentFile, FileHandle, completion: @Sendable (Bool) -> Void)
+
+        /// The length, when it is known before sending.
+        var count: Int? {
             switch self {
             case .bytes(let data): data.count
             case .file(_, let size, _): size
+            case .growing: nil
             }
         }
     }
@@ -57,21 +64,15 @@ extension Response {
         Response(status: .ok, headers: [("Content-Type", audio ? "audio/mp4" : "video/mp4")], body: .bytes(data))
     }
 
-    /// Streams a segment file, then reports whether it reached the client.
-    static func segment(_ url: URL, audio: Bool, completion: @escaping @Sendable (Bool) -> Void) throws -> Response {
-        let handle = try FileHandle(forReadingFrom: url)
-        let size: Int
-        do {
-            size = Int(try handle.seekToEnd())
-            try handle.seek(toOffset: 0)
-        } catch {
-            try? handle.close()
-            throw error
-        }
+    /// Streams a segment, as it is written if it isn't finished, then reports whether all
+    /// of it reached the client.
+    static func segment(_ file: SegmentFile, audio: Bool, completion: @escaping @Sendable (Bool) -> Void) throws -> Response {
+        let size = file.finishedSize
+        let handle = try file.reader()
         return Response(
             status: .ok,
             headers: [("Content-Type", audio ? "audio/mp4" : "video/mp4")],
-            body: .file(handle, size: size, completion: completion)
+            body: size.map { .file(handle, size: $0, completion: completion) } ?? .growing(file, handle, completion: completion)
         )
     }
 }

@@ -118,7 +118,10 @@ struct VideoProducer: SegmentProducer {
 /// of the file or seeked to it.
 final class DecodeTimestampAssigner {
     private let shift: Int64
-    private let window = 32
+    /// Packets held back to find the smallest pts among them. H.264 and HEVC let at most 16
+    /// pictures precede another in decode order and follow it in output order. Each one held
+    /// delays a segment's first fragment by a frame.
+    private let window = 16
     private var queue: [(Packet, Int)] = []
     private var sortedPTS: [Int64] = []
 

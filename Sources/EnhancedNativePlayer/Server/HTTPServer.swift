@@ -5,7 +5,8 @@ import Network
 ///
 /// Requests on a connection are answered one after another, with keep-alive; separate
 /// connections are answered side by side. Bodies are sent with a Content-Length, and
-/// files in chunks, each sent once the one before it has been taken by the socket.
+/// files in pieces, each sent once the one before it has been taken by the socket. A
+/// segment still being written has no length yet and is sent with chunked encoding.
 final class HTTPListener: Sendable {
     typealias Handler = @Sendable (HTTPRequest) async -> Response
 
@@ -279,7 +280,7 @@ final class HTTPConnection: Sendable {
         for header in response.headers {
             head += "\(header.name): \(header.value)\r\n"
         }
-        head += "Content-Length: \(response.body.count)\r\n"
+        head += response.body.count.map { "Content-Length: \($0)\r\n" } ?? "Transfer-Encoding: chunked\r\n"
         head += "Date: \(HTTPDate.now())\r\n"
         head += "Server: \(serverName)\r\n"
         head += "Connection: \(keepAlive ? "keep-alive" : "close")\r\n\r\n"
@@ -299,6 +300,36 @@ final class HTTPConnection: Sendable {
             while let chunk = try handle.read(upToCount: Self.fileChunkSize), !chunk.isEmpty {
                 try await send(chunk)
             }
+            delivered = true
+        case .growing(let file, let handle, let completion):
+            var delivered = false
+            defer {
+                try? handle.close()
+                // Reset rather than closed: URLSession takes a body that a plain close cut
+                // short, final chunk missing, for a whole one.
+                if !delivered { connection.forceCancel() }
+                completion(delivered)
+            }
+            try await send(Data(head.utf8))
+            var offset = 0
+            sending: while true {
+                switch await file.progress(past: offset) {
+                case .available(let count):
+                    guard let data = try handle.read(upToCount: min(count, Self.fileChunkSize)), !data.isEmpty else {
+                        throw EnhancedPlayerError.cancelled
+                    }
+                    var chunk = Data((String(data.count, radix: 16) + "\r\n").utf8)
+                    chunk.append(data)
+                    chunk.append(Data("\r\n".utf8))
+                    try await send(chunk)
+                    offset += data.count
+                case .ended(.finished):
+                    break sending
+                case .ended(.abandoned):
+                    throw EnhancedPlayerError.cancelled
+                }
+            }
+            try await send(Data("0\r\n\r\n".utf8))
             delivered = true
         }
     }
