@@ -146,6 +146,7 @@ The end-to-end suite checks:
 - the 5-segment window and delete-after-send
 - cleanup on stop
 - real AVPlayer playback, seeking and audio-track switching
+- PGS display sets the video remux hands over matching a read of each segment
 - PGS frames read right after a seek matching a full pass of the track, and AVPlayer reporting the selected PGS rendition
 - ASS events read right after a seek matching a full pass, attached fonts found, libass drawing an event from its first millisecond, and AVPlayer reporting the selected ASS rendition
 - ASS samples switching image at exactly the item time the video frame does, at each frame around several events' starts and ends (paused seeks to a frame's first instant and to 0.5 ms before it, checked against `AVPlayerItemVideoOutput`)

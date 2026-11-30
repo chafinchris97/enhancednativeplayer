@@ -8,6 +8,8 @@ struct VideoProducer: SegmentProducer {
     let context: RemuxContext
     /// Set for the `video_sdr_{n}.mp4` rendition.
     var rewriter: SDRBitstreamRewriter?
+    /// Takes the PGS display sets in the stretch a run reads.
+    var pgs: PGSFrameStore?
 
     func produce(_ run: RemuxRun) throws {
         let media = context.media
@@ -17,7 +19,8 @@ struct VideoProducer: SegmentProducer {
 
         let demuxer = try Demuxer(file: context.file, token: run.token, findStreamInfo: false, role: .playback)
         let input = demuxer.stream(video.streamIndex)
-        demuxer.discardAll(except: [video.streamIndex])
+        var collector = pgs.flatMap { PGSCollector(store: $0, context: context) }
+        demuxer.discardAll(except: (collector?.streamIndices ?? []).union([video.streamIndex]))
 
         let start = run.startSegment
         let target = plan.segments[start].start
@@ -53,7 +56,11 @@ struct VideoProducer: SegmentProducer {
         var current = start
         var started = false
         while try demuxer.read(into: packet) {
-            guard packet.streamIndex == video.streamIndex else { continue }
+            guard packet.streamIndex == video.streamIndex else {
+                collector?.subtitle(packet)
+                continue
+            }
+            collector?.video(packet, timeBase: video.timeBase, fromStart: start == 0)
             let ts = usesDTS ? packet.dts : packet.pts
             if !started {
                 guard ts != FF.noPTS, packet.isKeyframe, ts >= target else { continue }
@@ -73,6 +80,7 @@ struct VideoProducer: SegmentProducer {
                 try emit(copy, segment: current)
             }
         }
+        collector?.finish()
         if let assigner {
             for (assigned, segment) in assigner.drain() {
                 try emit(assigned, segment: segment)

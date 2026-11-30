@@ -31,4 +31,30 @@ struct SubtitleSegmentCacheTests {
         await #expect(throws: EnhancedPlayerError.self) { try await old.value }
         #expect(try await near.value == 200)
     }
+
+    /// Turning subtitles off and on again: the new read neither joins the stopped one, nor is
+    /// forgotten when the stopped one ends.
+    @Test func aStoppedReadIsReplaced() async throws {
+        let cache = SubtitleSegmentCache<Int>()
+        let token = CancellationToken()
+        let old = Task {
+            try await cache.value(track: 0, segment: 1, token: token) {
+                while !token.isCancelled { Thread.sleep(forTimeInterval: 0.01) }
+                Thread.sleep(forTimeInterval: 0.2)
+                throw EnhancedPlayerError.cancelled
+            }
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        await cache.cancelLoads(outside: -1...(-1))
+        let new = Task {
+            try await cache.value(track: 0, segment: 1, token: CancellationToken()) {
+                Thread.sleep(forTimeInterval: 0.5)
+                return 1
+            }
+        }
+        await #expect(throws: EnhancedPlayerError.self) { try await old.value }
+        let joined = try await cache.value(track: 0, segment: 1) { 2 }
+        #expect(joined == 1)
+        #expect(try await new.value == 1)
+    }
 }

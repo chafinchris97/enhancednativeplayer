@@ -430,6 +430,21 @@ final class EnhancedPlaybackSession: Sendable {
         return try await core.pgsFrames.frames(track: core.context.media.subtitles[track], segment: segment)
     }
 
+    /// The segment's display sets, if the video remux handed them over.
+    func collectedPGS(track: Int, segment: Int) -> [PGSDisplaySet]? {
+        core.pgsFrames.collectedSets(track: track, segment: segment)
+    }
+
+    /// The segment's display sets, if a read of the file found them.
+    func readPGS(track: Int, segment: Int) async -> [PGSDisplaySet]? {
+        await core.pgsFrames.readSets(track: track, segment: segment)
+    }
+
+    /// Stops the PGS reads still running, for a track that is no longer drawn.
+    func cancelPGSReads() async {
+        await core.pgsFrames.cancelReads()
+    }
+
     /// What returning from a suspension does: a fresh listener on the same port.
     func rebindServer() async {
         await server.rebind()
@@ -483,7 +498,8 @@ final class PlaybackSessionCore: Sendable {
         var playlists = PlaylistBuilder(media: context.media, plan: context.plan, subtitleGrid: context.subtitleGrid)
         playlists.trickplay = trickplay
         self.playlists = playlists
-        pgsFrames = PGSFrameStore(context: context)
+        let pgsFrames = PGSFrameStore(context: context)
+        self.pgsFrames = pgsFrames
         assEvents = ASSEventStore(context: context)
         // A seek stops the subtitle reads still running for the position it left. Those
         // from one segment before the new position to a minute after it stay.
@@ -505,7 +521,7 @@ final class PlaybackSessionCore: Sendable {
             logger: logger.category(.remux),
             fileName: { segment, _ in "video_\(segment).mp4" },
             producer: { _ -> SegmentProducer in
-                context.media.video.rendered == nil ? VideoProducer(context: context) : PlaceholderVideoProducer(context: context)
+                context.media.video.rendered == nil ? VideoProducer(context: context, pgs: pgsFrames) : PlaceholderVideoProducer(context: context)
             },
             onSeek: onSeek
         )
@@ -518,7 +534,7 @@ final class PlaybackSessionCore: Sendable {
             logger: logger.category(.remux),
             fileName: { segment, _ in "video_sdr_\(segment).mp4" },
             producer: { _ -> SegmentProducer in
-                context.media.video.rendered == nil ? VideoProducer(context: context, rewriter: context.sdrRewriter) : PlaceholderVideoProducer(context: context, sdr: true)
+                context.media.video.rendered == nil ? VideoProducer(context: context, rewriter: context.sdrRewriter, pgs: pgsFrames) : PlaceholderVideoProducer(context: context, sdr: true)
             },
             onSeek: onSeek
         )

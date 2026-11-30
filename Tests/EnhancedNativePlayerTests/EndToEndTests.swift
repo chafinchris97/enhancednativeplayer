@@ -280,6 +280,31 @@ struct EndToEndTests {
         await session.stop()
     }
 
+    /// Matroska with copied video and PGS subtitles: what the video remux hands over as it
+    /// plays, from the start and from a seek, is what reading the segments finds.
+    @Test func pgsCollectedByTheRemuxMatchesReadingIt() async throws {
+        let session = try await EnhancedPlaybackSession.start(url: source)
+        let plain = try await EnhancedPlaybackSession.start(url: source)
+        defer { Task { await session.stop(); await plain.stop() } }
+        guard let track = session.subtitleTrackNames.firstIndex(where: { session.pgsTrack(named: $0) != nil }) else { return }
+        let base = session.masterPlaylistURL.deletingLastPathComponent()
+        let count = try await text(base, "video.m3u8").split(separator: "\n").count { $0.hasPrefix("#EXTINF") }
+        let last = session.subtitleSegment(atTicks: Int64(session.duration * 10_000_000))
+        for start in [count / 2, 0] {
+            for index in start..<count { _ = try await data(base, "video_\(index).mp4") }
+            try await waitUntil(timeout: 10) { session.collectedPGS(track: track, segment: last) != nil }
+            let covered = (0...last).filter { session.collectedPGS(track: track, segment: $0) != nil }
+            print("PGS from video segment \(start): collected \(covered.count) of \(last + 1)")
+            #expect(start > 0 ? covered.count >= last / 2 - 2 : covered == Array(0...last))
+            for segment in covered {
+                _ = try await plain.pgsFrames(track: track, segment: segment)
+                let read = await plain.readPGS(track: track, segment: segment)
+                #expect(read != nil)
+                #expect(session.collectedPGS(track: track, segment: segment) == read, "segment \(segment)")
+            }
+        }
+    }
+
     /// Files with PGS subtitles: frames read straight after a seek are what a full pass
     /// shows at that time, and choosing the rendition in AVPlayer says which track to draw.
     @MainActor

@@ -21,15 +21,19 @@ actor SubtitleSegmentCache<Value: Sendable> {
     func value(track: Int, segment: Int, token: CancellationToken? = nil, read: @escaping @Sendable () throws -> Value) async throws -> Value {
         let key = Key(track: track, segment: segment)
         if let value = loaded[key] { return value }
-        if let task = loading[key] { return try await task.value }
+        // A read told to stop only fails, so it is replaced rather than joined.
+        if let task = loading[key], tokens[key]?.isCancelled != true { return try await task.value }
+        try Task.checkCancellation()
         let task = Task {
             try await runBlocking(label: "ENP.subtitle", read)
         }
         loading[key] = task
         tokens[key] = token
         defer {
-            loading[key] = nil
-            tokens[key] = nil
+            if loading[key] == task {
+                loading[key] = nil
+                tokens[key] = nil
+            }
         }
         let value = try await task.value
         loaded[key] = value
@@ -45,6 +49,11 @@ actor SubtitleSegmentCache<Value: Sendable> {
         }
     }
 
+    /// What a finished read found, without starting one.
+    func loadedValue(track: Int, segment: Int) -> Value? {
+        loaded[Key(track: track, segment: segment)]
+    }
+
     /// Forgets all but `segments` of `track`.
     func retain(track: Int, segments: ClosedRange<Int>) {
         loaded = loaded.filter { $0.key.track == track && segments.contains($0.key.segment) }
@@ -57,7 +66,7 @@ actor SubtitleSegmentCache<Value: Sendable> {
 enum SubtitlePacketReader {
     /// Muxers place a cue near its time, not exactly on it, so the read overlaps the
     /// segment by this much on both sides.
-    private static let marginTicks: Int64 = 10_000_000
+    static let marginTicks: Int64 = 10_000_000
 
     /// Calls `body` with each of the segment's packets and its position in the playlist timeline.
     /// Where the read walks the video too (Matroska), `videoFrame` gets the position of each
@@ -162,18 +171,45 @@ enum SubtitleCueReader {
 }
 
 /// Turns a PGS track into frames around the playhead. Unlike cues, a segment's frames
-/// can't stand alone and its bitmaps aren't small, so earlier segments are read as needed
-/// and only the ones near the playhead are kept.
+/// can't stand alone and its bitmaps aren't small, so earlier segments are looked at as
+/// needed and only the ones near the playhead are kept.
+///
+/// A Matroska video remux reads the subtitles' bytes anyway, so it hands over the display
+/// sets of every segment it passes (`PGSCollector`), and only a segment it hasn't passed is
+/// read from the file. Elsewhere every segment is.
 final class PGSFrameStore: Sendable {
     /// How far back, in segments, a read looks for what is on screen as a segment starts
     /// and for the objects its display sets lean on.
     static let lookback = 3
+    /// How much of the bitmaps handed over is kept, the latest handed over.
+    static let collectedBytes = 32 << 20
+
+    private struct Key: Hashable {
+        let track: Int
+        let segment: Int
+    }
+
+    private struct Collected {
+        var sets: [Key: [PGSDisplaySet]] = [:]
+        var sizes: [Int: Int] = [:]
+        /// The segments in `sets`, the latest handed over last.
+        var order: [Int] = []
+        var bytes = 0
+    }
 
     private let context: RemuxContext
     private let cache = SubtitleSegmentCache<[PGSDisplaySet]>()
+    private let collected = Mutex(Collected())
 
     init(context: RemuxContext) {
         self.context = context
+    }
+
+    /// The tracks a video remux hands over: none where the engine draws the video, whose
+    /// placeholder doesn't read the file, or in MP4, where a read skips the video.
+    var collectedTracks: [SubtitleTrack] {
+        guard context.media.video.rendered == nil, !context.media.keyframes.usesDecodeTimestamps else { return [] }
+        return context.media.subtitles.filter { $0.isPGS && !$0.isExternal }
     }
 
     /// Every frame known to matter from the start of `segment` to its end, in order. The
@@ -181,26 +217,148 @@ final class PGSFrameStore: Sendable {
     func frames(track: SubtitleTrack, segment: Int) async throws -> [PGSFrame] {
         let first = max(0, segment - Self.lookback)
         await cache.retain(track: track.index, segments: first...(segment + 1))
+        await cache.cancelLoads(outside: first...(segment + 1))
         let segmentStart = context.subtitleGrid.startTicks(of: segment)
+        let looksBackInFile = collectedTracks.isEmpty
         var sets = try await displaySets(track: track, segment: segment)
         var earliest = segment
         while earliest > first {
             let hasEarlierState = sets.first.map { $0.startTicks <= segmentStart } ?? false
             if hasEarlierState, PGSCompositor.replay(sets).isComplete { break }
             earliest -= 1
-            sets = try await displaySets(track: track, segment: earliest) + sets
+            if looksBackInFile {
+                sets = try await displaySets(track: track, segment: earliest) + sets
+            } else if let earlier = await knownSets(track: track.index, segment: earliest) {
+                sets = earlier + sets
+            } else {
+                // A read of it would download as much as playing it does, so right after a
+                // seek a subtitle that began before this segment isn't shown.
+                break
+            }
         }
         return PGSCompositor.replay(sets).frames
     }
 
+    /// Stops the reads from the file still running.
+    func cancelReads() async {
+        await cache.cancelLoads(outside: -1...(-1))
+    }
+
+    /// A segment's display sets of every collected track, from a run that read all of it.
+    func collect(segment: Int, sets: [Int: [PGSDisplaySet]]) {
+        let size = sets.values.joined().reduce(0) { total, set in
+            total + set.objects.values.reduce(0) { $0 + $1.rle.count }
+        }
+        collected.withLock { state in
+            if let old = state.sizes[segment] {
+                state.bytes -= old
+                state.order.removeAll { $0 == segment }
+            }
+            for (track, list) in sets { state.sets[Key(track: track, segment: segment)] = list }
+            state.sizes[segment] = size
+            state.order.append(segment)
+            state.bytes += size
+            while state.bytes > Self.collectedBytes, state.order.count > 1 {
+                let oldest = state.order.removeFirst()
+                state.bytes -= state.sizes.removeValue(forKey: oldest) ?? 0
+                for track in sets.keys { state.sets[Key(track: track, segment: oldest)] = nil }
+            }
+        }
+    }
+
+    func collectedSets(track: Int, segment: Int) -> [PGSDisplaySet]? {
+        collected.withLock { $0.sets[Key(track: track, segment: segment)] }
+    }
+
+    func readSets(track: Int, segment: Int) async -> [PGSDisplaySet]? {
+        await cache.loadedValue(track: track, segment: segment)
+    }
+
+    private func knownSets(track: Int, segment: Int) async -> [PGSDisplaySet]? {
+        if let sets = collectedSets(track: track, segment: segment) { return sets }
+        return await cache.loadedValue(track: track, segment: segment)
+    }
+
     private func displaySets(track: SubtitleTrack, segment: Int) async throws -> [PGSDisplaySet] {
+        if let sets = collectedSets(track: track.index, segment: segment) { return sets }
         let context = context
-        return try await cache.value(track: track.index, segment: segment) {
+        let token = CancellationToken(parent: context.token)
+        return try await cache.value(track: track.index, segment: segment, token: token) {
             var parser = PGSParser()
-            try SubtitlePacketReader.forEachPacket(context: context, track: track, segment: segment) { packet, position in
+            try SubtitlePacketReader.forEachPacket(context: context, track: track, segment: segment, token: token) { packet, position in
                 parser.append(payload: packet.subtitlePayload, ticks: position)
             }
             return parser.finish()
         }
+    }
+}
+
+/// Gathers the PGS display sets in the stretch a video remux run reads, a segment at a time.
+/// A segment is handed over once the run has read from `marginTicks` before it to as far
+/// past it, which is what a read of the segment on its own would see.
+struct PGSCollector {
+    private let store: PGSFrameStore
+    private let grid: SubtitleGrid
+    private let tracks: [Int32: SubtitleTrack]
+    private let originTicks: Int64
+    private var parsers: [Int: [Int: PGSParser]] = [:]
+    /// The next segment to hand over; nil before the first video packet.
+    private var next: Int?
+
+    /// Nil when there is nothing to collect.
+    init?(store: PGSFrameStore, context: RemuxContext) {
+        let tracks = store.collectedTracks
+        guard !tracks.isEmpty else { return nil }
+        self.store = store
+        self.tracks = Dictionary(uniqueKeysWithValues: tracks.map { ($0.streamIndex, $0) })
+        grid = context.subtitleGrid
+        originTicks = context.originTicks
+    }
+
+    var streamIndices: Set<Int32> { Set(tracks.keys) }
+
+    mutating func subtitle(_ packet: Packet) {
+        guard let track = tracks[packet.streamIndex] else { return }
+        let ts = packet.pts != FF.noPTS ? packet.pts : packet.dts
+        guard ts != FF.noPTS else { return }
+        let position = track.timeBase.rescaleNearest(ts, to: .ticks) - originTicks
+        let segment = max(0, Int(position / SubtitleGrid.segmentTicks))
+        guard segment < grid.count, segment >= next ?? 0 else { return }
+        parsers[segment, default: [:]][track.index, default: PGSParser()].append(payload: packet.subtitlePayload, ticks: position)
+    }
+
+    /// Takes a video packet and hands over the segments it shows the run has passed.
+    /// `fromStart` says the run reads the file from its beginning.
+    mutating func video(_ packet: Packet, timeBase: Rational, fromStart: Bool) {
+        let ts = packet.pts != FF.noPTS ? packet.pts : packet.dts
+        guard ts != FF.noPTS else { return }
+        let position = timeBase.rescaleNearest(ts, to: .ticks) - originTicks
+        if next == nil {
+            var first = 0
+            if !fromStart {
+                while first < grid.count, grid.startTicks(of: first) - SubtitlePacketReader.marginTicks < position { first += 1 }
+            }
+            next = first
+            parsers = parsers.filter { $0.key >= first }
+        }
+        while let segment = next, segment < grid.count, grid.endTicks(of: segment) + SubtitlePacketReader.marginTicks <= position {
+            handOver(segment)
+        }
+    }
+
+    /// The run reached the end of the file.
+    mutating func finish() {
+        while let segment = next, segment < grid.count { handOver(segment) }
+    }
+
+    private mutating func handOver(_ segment: Int) {
+        var sets: [Int: [PGSDisplaySet]] = [:]
+        for track in tracks.values {
+            var parser = parsers[segment]?[track.index] ?? PGSParser()
+            sets[track.index] = parser.finish()
+        }
+        parsers[segment] = nil
+        store.collect(segment: segment, sets: sets)
+        next = segment + 1
     }
 }

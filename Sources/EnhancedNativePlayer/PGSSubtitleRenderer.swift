@@ -28,6 +28,8 @@ final class PGSSubtitleRenderer {
     private var frames: [PGSFrame] = []
     private var framesSegment: Int?
     private var loadTask: Task<Void, Never>?
+    /// Stops the reads of the track drawn before; a load waits for it, or it could be stopped too.
+    private var cancelTask: Task<Void, Never>?
 
     init(session: EnhancedPlaybackSession, container: UIView) {
         self.session = session
@@ -75,6 +77,7 @@ final class PGSSubtitleRenderer {
         self.track = track
         loadTask?.cancel()
         loadTask = nil
+        cancelTask = Task { [session] in await session.cancelPGSReads() }
         frames = []
         framesSegment = nil
         overlay.show(nil)
@@ -105,14 +108,15 @@ final class PGSSubtitleRenderer {
     private func load(track: Int, segment: Int) {
         framesSegment = segment
         loadTask?.cancel()
-        loadTask = Task { [weak self, session, logger] in
+        loadTask = Task { [weak self, session, logger, cancelTask] in
+            await cancelTask?.value
             do {
                 let frames = try await session.pgsFrames(track: track, segment: segment)
                 guard let self, !Task.isCancelled else { return }
                 self.frames = frames
                 if let time = self.player?.currentTime() { self.update(at: time) }
             } catch {
-                if !(error is CancellationError) {
+                if !(error is CancellationError), !Task.isCancelled {
                     logger.warning("PGS segment \(segment) of track \(track) not read: \(error)")
                 }
                 return
