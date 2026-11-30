@@ -430,7 +430,7 @@ final class EnhancedPlaybackSession: Sendable {
         return try await core.pgsFrames.frames(track: core.context.media.subtitles[track], segment: segment)
     }
 
-    /// What returning to the foreground does: a fresh listener on the same port.
+    /// What returning from a suspension does: a fresh listener on the same port.
     func rebindServer() async {
         await server.rebind()
     }

@@ -1,16 +1,13 @@
 import Foundation
 import Logging
-#if canImport(UIKit) && !os(watchOS)
-import UIKit
-#endif
 
 /// The local HTTP server AVPlayer talks to. Every playlist and segment is a route;
 /// playlists are rendered when requested, segments come from the pipelines.
 ///
 /// The system reclaims the listening socket of an app that stays suspended for a while,
 /// after which AVPlayer's requests to this port go unanswered and playback spins forever.
-/// So the listener is bound again on the same port whenever the app returns to the
-/// foreground, and whenever it closes without `stop()`.
+/// So the listener is bound again on the same port when the player finds the app was
+/// suspended, and whenever it closes without `stop()`.
 final class HLSServer: Sendable {
     private struct Instance {
         let id: Int
@@ -23,7 +20,6 @@ final class HLSServer: Sendable {
         var launches = 0
         var rebinding = false
         var stopped = false
-        var foregroundObserver: (any NSObjectProtocol)?
     }
 
     private let session: PlaybackSessionCore
@@ -37,40 +33,26 @@ final class HLSServer: Sendable {
 
     /// Starts listening on an ephemeral loopback port and returns it.
     func start() async throws -> Int {
-        let port = try await launch(port: 0)
-        #if canImport(UIKit) && !os(watchOS)
-        await MainActor.run {
-            let observer = NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { [weak self] _ in
-                Task { await self?.rebind() }
-            }
-            let keep = state.withLock { state in
-                guard !state.stopped else { return false }
-                state.foregroundObserver = observer
-                return true
-            }
-            if !keep { NotificationCenter.default.removeObserver(observer) }
-        }
-        #endif
-        return port
+        try await launch(port: 0)
     }
 
     func stop() async {
-        let (current, observer) = state.withLock { state in
+        let current = state.withLock { state in
             state.stopped = true
-            defer {
-                state.current = nil
-                state.foregroundObserver = nil
-            }
-            return (state.current, state.foregroundObserver)
+            defer { state.current = nil }
+            return state.current
         }
-        if let observer { NotificationCenter.default.removeObserver(observer) }
         guard let current else { return }
         await current.listener.shutdownAndWait()
     }
 
     /// Replaces the listener with a fresh one on the same port. With `replacing`, only
-    /// if that instance is still the current one.
+    /// if that instance is still the current one. One rebind at a time: a listener bound
+    /// before a suspension may not have survived it, so a later call binds its own.
     func rebind(replacing id: Int? = nil) async {
+        while state.withLock({ $0.rebinding && !$0.stopped }) {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
         let claimed = state.withLock { state -> (old: Instance?, port: Int)? in
             guard !state.stopped, !state.rebinding, state.port > 0 else { return nil }
             if let id, state.current?.id != id { return nil }

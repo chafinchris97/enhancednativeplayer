@@ -131,6 +131,12 @@ public final class EnhancedPlayer {
     @ObservationIgnored private var playsSDRMaster = false
     @ObservationIgnored private var forcedSubtitles: ForcedSubtitleSelector?
     @ObservationIgnored private var audioSessionActive = false
+    /// Whether AVPlayer was playing, or trying to, when the app was last left: AVKit has
+    /// paused it by the time the app is in the background.
+    @ObservationIgnored private var playedWhenLeft = false
+    @ObservationIgnored private var background: BackgroundStay?
+    /// From entering the background until playback has been put right again.
+    @ObservationIgnored private var recovering = false
     #if os(tvOS)
     /// Kept because the view has no window any more by the time it goes away.
     @ObservationIgnored private var displayManager: AVDisplayManager?
@@ -640,6 +646,9 @@ public final class EnhancedPlayer {
         if let item { logSummary(of: item) }
         sessionObservers.forEach { NotificationCenter.default.removeObserver($0) }
         sessionObservers = []
+        background?.end()
+        background = nil
+        recovering = false
         avPlayer.pause()
         avPlayer.replaceCurrentItem(with: nil)
         item = nil
@@ -884,6 +893,8 @@ public final class EnhancedPlayer {
                     // The start position held for the SDR fallback; from here on, time moves.
                     if self.isReady { self.startPosition = nil }
                 case .failed:
+                    // Its server was suspended with the app: the return reloads it.
+                    if self.recovering { return }
                     guard let error = item.error else { return }
                     if master == session.masterPlaylistURL, let sdrMaster = session.sdrMasterPlaylistURL, DisplayRefusal.matches(error, iFramePlaylistWithheld: session.iFramePlaylistWithheld) {
                         let nsError = error as NSError
@@ -991,11 +1002,19 @@ public final class EnhancedPlayer {
         let center = NotificationCenter.default
         let logger = log(.player)
         sessionObservers = [
-            center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
-                logger.info("App entered the background")
+            center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.playedWhenLeft = self.isReady ? self.avPlayer.timeControlStatus != .paused : self.wantsToPlay
+                }
             },
-            center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
+            center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                logger.info("App entered the background")
+                MainActor.assumeIsolated { self?.didEnterBackground() }
+            },
+            center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
                 logger.info("App entering the foreground")
+                MainActor.assumeIsolated { self?.willEnterForeground() }
             },
             center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { _ in
                 logger.warning("Memory warning")
@@ -1018,6 +1037,55 @@ public final class EnhancedPlayer {
                 logger.notice("Audio route changed (reason \(reason.rawValue)): \(outputs.isEmpty ? "no output" : outputs)")
             },
         ]
+    }
+
+    private func didEnterBackground() {
+        background?.end()
+        background = BackgroundStay(errors: item?.errorLog()?.events.count ?? 0)
+        recovering = true
+    }
+
+    /// The server doesn't answer while the app is suspended, and may have lost its socket.
+    /// AVPlayer, which runs outside the app, gives up on what it was loading meanwhile and
+    /// doesn't ask again once the server is back: it waits forever, without an error. So the
+    /// server gets a new socket and AVPlayer a new item, at the same place.
+    private func willEnterForeground() {
+        guard let background else { return }
+        self.background = nil
+        background.end()
+        let failed = item?.status == .failed || (item?.errorLog()?.events.count ?? 0) > background.errors
+        guard let session, background.wasSuspended || failed else {
+            recovering = false
+            return
+        }
+        Task {
+            await session.rebindServer()
+            // Left again meanwhile: the next return sees to it, whatever happened in between.
+            if let next = self.background {
+                next.markSuspended()
+                return
+            }
+            recovering = false
+            guard self.session === session else { return }
+            reload(session)
+        }
+    }
+
+    /// A new item in place of the current one, on the same tracks and at the same position.
+    private func reload(_ session: EnhancedPlaybackSession) {
+        guard item != nil, status != .ended, status != .failed else { return }
+        if isReady {
+            if startPosition == nil { startPosition = currentTime.timeInterval }
+            if let audio = audioSelection { startSelection.audio = audio.index }
+            startSelection.subtitle = subtitleSelection.map { .track($0.index) } ?? .off
+            wantsToPlay = playedWhenLeft
+        }
+        session.setStartSelection(startSelection)
+        log(.player).notice("Reloading after the app was suspended, at \(String(format: "%.1f", startPosition ?? 0)) s")
+        status = .loading
+        let master = playsSDRMaster ? session.sdrMasterPlaylistURL ?? session.masterPlaylistURL : session.masterPlaylistURL
+        if audioSessionActive { activateAudioSession() }
+        begin(session, master: master)
     }
 
     private func updateStatus() {
@@ -1050,6 +1118,42 @@ public final class EnhancedPlayer {
                 log(.player).info("Playing audio \(audio), subtitles \(subtitle)")
             }
         }
+    }
+}
+
+/// One stay in the background, and whether the app was suspended during it: a tick comes
+/// every half second for as long as the app runs.
+@MainActor
+private final class BackgroundStay {
+    /// How many errors the item had logged when the stay began.
+    let errors: Int
+    private var lastTick = ContinuousClock.now
+    private var suspended = false
+    private var ticks: Task<Void, Never>?
+
+    init(errors: Int) {
+        self.errors = errors
+        ticks = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                self?.tick()
+            }
+        }
+    }
+
+    var wasSuspended: Bool {
+        tick()
+        return suspended
+    }
+
+    func markSuspended() { suspended = true }
+
+    func end() { ticks?.cancel() }
+
+    private func tick() {
+        let now = ContinuousClock.now
+        if now - lastTick > .seconds(2) { suspended = true }
+        lastTick = now
     }
 }
 
