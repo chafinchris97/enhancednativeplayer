@@ -137,6 +137,10 @@ public final class EnhancedPlayer {
     @ObservationIgnored private var background: BackgroundStay?
     /// From entering the background until playback has been put right again.
     @ObservationIgnored private var recovering = false
+    /// Who this player is to `CaptionDisplayType`.
+    private let captionOwner = UUID()
+    /// The subtitle selection to make once the item is ready; a nil option is off.
+    @ObservationIgnored private var pendingSubtitle: (option: AVMediaSelectionOption?, group: AVMediaSelectionGroup)?
     #if os(tvOS)
     /// Kept because the view has no window any more by the time it goes away.
     @ObservationIgnored private var displayManager: AVDisplayManager?
@@ -367,16 +371,34 @@ public final class EnhancedPlayer {
         Task { await self.selectSubtitle(named: name, in: item) }
     }
 
-    /// Sets the system caption display type the way the switch in AVKit's subtitles menu does
-    /// (always on for a track, forced only for off), then selects the rendition. The switch
-    /// follows the display type, so it then shows the selection. Like the switch, this changes
-    /// the user's setting for every app.
+    /// Selects the rendition, and sets the system caption display type the way the switch in
+    /// AVKit's subtitles menu does (always on for a track, forced only for off). The switch
+    /// follows the display type, so it then shows the selection. The display type is the user's
+    /// setting for every app, so it is put back shortly after.
+    ///
+    /// Nothing is selected while the item loads: a selection made then doesn't hold against
+    /// AVPlayer's automatic criteria, which go by the user's display type. It waits for the item
+    /// to be ready, where one made the same way as during playback does.
     private func selectSubtitle(named name: String?, in item: AVPlayerItem) async {
-        MACaptionAppearanceSetDisplayType(.user, name == nil ? .forcedOnly : .alwaysOn)
-        await select(named: name, characteristic: .legible, in: item)
+        await select(named: name, characteristic: .legible, in: item) { option, group in
+            self.pendingSubtitle = (option, group)
+            self.applyPendingSubtitle(to: item)
+        }
     }
 
-    private func select(named name: String?, characteristic: AVMediaCharacteristic, in item: AVPlayerItem) async {
+    private func applyPendingSubtitle(to item: AVPlayerItem) {
+        guard let (option, group) = pendingSubtitle, self.item === item, item.status == .readyToPlay else { return }
+        pendingSubtitle = nil
+        CaptionDisplayType.shared.change(to: option == nil ? .forcedOnly : .alwaysOn, owner: captionOwner) {
+            try? await Task.sleep(for: Self.captionHold)
+        }
+        item.select(option, in: group)
+    }
+
+    /// How long the display type stays changed: put back sooner, AVKit's switch follows it back.
+    private static let captionHold: Duration = .seconds(1)
+
+    private func select(named name: String?, characteristic: AVMediaCharacteristic, in item: AVPlayerItem, using apply: ((AVMediaSelectionOption?, AVMediaSelectionGroup) -> Void)? = nil) async {
         // The groups only exist once the master playlist has been read.
         guard let group = try? await item.asset.loadMediaSelectionGroup(for: characteristic), self.item === item else { return }
         let option = name.flatMap { name in group.options.first { $0.renditionName == name } }
@@ -384,7 +406,11 @@ public final class EnhancedPlayer {
             log(.player).warning("No rendition named \(name!)")
             return
         }
-        item.select(option, in: group)
+        if let apply {
+            apply(option, group)
+        } else {
+            item.select(option, in: group)
+        }
     }
 
     // MARK: Presentation
@@ -652,6 +678,8 @@ public final class EnhancedPlayer {
         avPlayer.pause()
         avPlayer.replaceCurrentItem(with: nil)
         item = nil
+        pendingSubtitle = nil
+        CaptionDisplayType.shared.restoreNow(owner: captionOwner)
         appliedMetadata = nil
         appliedChapters = nil
         chapterPictureRun?.token.cancel()
@@ -757,6 +785,9 @@ public final class EnhancedPlayer {
     private func begin(_ session: EnhancedPlaybackSession, master: URL) {
         removeItemObservers()
         isReady = false
+        pendingSubtitle = nil
+        // The new item loads under the user's own display type.
+        CaptionDisplayType.shared.restoreNow(owner: captionOwner)
         let item = AVPlayerItem(url: master)
         // Segments reach AVPlayer at the source's pace, not all at once, and by default it
         // then holds playback until about 10 s are loaded. The engine itself produces further
@@ -889,6 +920,8 @@ public final class EnhancedPlayer {
                 switch item.status {
                 case .readyToPlay:
                     self.logVideoFormat(item, when: "ready")
+                    // First, so the forced track is only turned on if none was chosen.
+                    self.applyPendingSubtitle(to: item)
                     self.forcedSubtitles?.itemIsReady(item)
                     // The start position held for the SDR fallback; from here on, time moves.
                     if self.isReady { self.startPosition = nil }
@@ -1043,6 +1076,8 @@ public final class EnhancedPlayer {
         background?.end()
         background = BackgroundStay(errors: item?.errorLog()?.events.count ?? 0)
         recovering = true
+        // The app may be suspended or killed before the hold ends.
+        CaptionDisplayType.shared.restoreNow(owner: captionOwner)
     }
 
     /// The server doesn't answer while the app is suspended, and may have lost its socket.
@@ -1109,9 +1144,12 @@ public final class EnhancedPlayer {
             if let name = selection.selectedMediaOption(in: audible)?.renditionName, let index = session.audioTrackNames.firstIndex(of: name) {
                 audioSelection = session.audioTracks[index]
             }
-            subtitleSelection = selection.selectedMediaOption(in: legible)?.renditionName
-                .flatMap { session.subtitleTrackNames.firstIndex(of: $0) }
-                .map { session.subtitleTracks[$0] }
+            // A selection still waiting to be made isn't AVPlayer's yet.
+            if pendingSubtitle == nil {
+                subtitleSelection = selection.selectedMediaOption(in: legible)?.renditionName
+                    .flatMap { session.subtitleTrackNames.firstIndex(of: $0) }
+                    .map { session.subtitleTracks[$0] }
+            }
             if before.0 != audioSelection || before.1 != subtitleSelection {
                 let audio = audioSelection.map { "\($0.index) (\($0.name))" } ?? "none"
                 let subtitle = subtitleSelection.map { "\($0.index) (\($0.name))" } ?? "off"
