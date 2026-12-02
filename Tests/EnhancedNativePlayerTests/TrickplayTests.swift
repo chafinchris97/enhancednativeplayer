@@ -136,6 +136,37 @@ struct TrickplayTests {
         }
     }
 
+    @Test func answersAThumbnailFromASheetNotYetCut() async throws {
+        // The same 3x2 sheet of 4x2 greys, as a file the store fetches.
+        let context = try #require(CGContext(data: nil, width: 12, height: 4, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+        for tile in 0..<6 {
+            context.setFillColor(gray: CGFloat(tile) / 5, alpha: 1)
+            context.fill(CGRect(x: tile % 3 * 4, y: 2 - tile / 3 * 2, width: 4, height: 2))
+        }
+        let out = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, try #require(context.makeImage()), [kCGImageDestinationLossyCompressionQuality: 1.0] as CFDictionary)
+        #expect(CGImageDestinationFinalize(destination))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("trickplay-\(UUID().uuidString).jpg")
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        let trickplay = Trickplay(width: 4, height: 2, tileWidth: 3, tileHeight: 2, interval: 1000, bandwidth: 0, sheets: [file])
+        let store = TrickplayTileStore(index: TrickplayIndex(trickplay: trickplay, count: 6), headers: [:], logger: Logger(label: "test"))
+        // Missing at first: the failure isn't kept, and the next request fetches again.
+        await #expect(throws: (any Error).self) { try await store.jpeg(sheet: 0, tile: 0) }
+        try (out as Data).write(to: file)
+        async let fourth = store.jpeg(sheet: 0, tile: 4)
+        async let second = store.jpeg(sheet: 0, tile: 1)
+        for (tile, still) in [(4, try await fourth), (1, try await second)] {
+            let image = try #require(CGImageSourceCreateWithData(still as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) })
+            #expect(abs(Self.meanGray(image) - Double(tile) / 5) < 0.08, "tile \(tile)")
+        }
+        await store.prefetch([0])
+        let image = try #require(CGImageSourceCreateWithData(try await store.jpeg(sheet: 0, tile: 9) as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) })
+        // Past the last thumbnail, the last.
+        #expect(abs(Self.meanGray(image) - 1) < 0.08)
+    }
+
     private static func meanGray(_ image: CGImage) -> Double {
         var pixels = [UInt8](repeating: 0, count: image.width * image.height)
         let context = CGContext(data: &pixels, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!

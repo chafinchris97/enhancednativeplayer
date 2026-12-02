@@ -26,6 +26,7 @@ final class TrickplayRendition: Sendable {
     /// The media playlists' clock: the `tfdt` of the playlist timeline's start, in `MotionJPEGFragments.timescale`.
     let startTime: UInt64
     private let tiles: TrickplayTileStore
+    private let prefetching = Mutex<Task<Void, Never>?>(nil)
 
     /// Nil, logged, when `trickplay` doesn't add up: playback goes ahead without thumbnails.
     init?(_ trickplay: Trickplay, duration: Double, originSeconds: Double, headers: [String: String], logger: Logger) {
@@ -65,6 +66,26 @@ final class TrickplayRendition: Sendable {
         return min(bandwidth, max(1, Int(perThumbnail.rounded(.up))))
     }
 
+    /// Fetches and cuts every sheet in the background, one at a time: first the one holding
+    /// `seconds` of the playlist timeline, then those around it, nearest first, so scrubbing
+    /// finds its thumbnails ready. Only the first call starts it.
+    func prefetch(fromPlaylistSeconds seconds: Double) {
+        let first = index.thumbnail(atFileSeconds: seconds + originSeconds).sheet
+        let sheets = (0..<trickplay.sheets.count).filter { index.count(ofSheet: $0) > 0 }
+        // Ahead before behind at the same distance.
+        let order = sheets.sorted { (abs($0 - first), $0 < first ? 1 : 0) < (abs($1 - first), $1 < first ? 1 : 0) }
+        let tiles = tiles
+        prefetching.withLock { task in
+            guard task == nil else { return }
+            task = Task(priority: .utility) { await tiles.prefetch(order) }
+        }
+    }
+
+    /// Stops `prefetch` after the sheet it is on.
+    func stop() {
+        prefetching.withLock { $0?.cancel() }
+    }
+
     /// `iframe_{index}.mp4`
     func fragment(_ index: Int) async throws -> Data {
         let (sheet, tile) = self.index.thumbnail(atFileSeconds: Double(index) + originSeconds)
@@ -77,13 +98,27 @@ final class TrickplayRendition: Sendable {
     }
 }
 
-/// Every thumbnail of a sheet as its own JPEG, by sheet, fetched and cut on first use.
+/// Every thumbnail of a sheet as its own JPEG, by sheet. A sheet is fetched and decoded on first
+/// use or by `prefetch`, then all of its thumbnails encoded; a thumbnail asked for before that is
+/// done is encoded on its own and answered right away.
 actor TrickplayTileStore {
+    private enum Sheet {
+        /// Being fetched and decoded.
+        case loading(Task<DecodedSheet, Error>)
+        /// Decoded, its thumbnails being encoded.
+        case cutting(DecodedSheet, Task<Void, Never>)
+        case ready([Data])
+    }
+
+    private enum Available {
+        case decoded(DecodedSheet)
+        case ready([Data])
+    }
+
     private let index: TrickplayIndex
     private let headers: [String: String]
     private let logger: Logger
-    private var sheets: [Int: [Data]] = [:]
-    private var loading: [Int: Task<[Data], Error>] = [:]
+    private var sheets: [Int: Sheet] = [:]
 
     init(index: TrickplayIndex, headers: [String: String], logger: Logger) {
         self.index = index
@@ -92,32 +127,70 @@ actor TrickplayTileStore {
     }
 
     func jpeg(sheet: Int, tile: Int) async throws -> Data {
-        let stills = try await stills(of: sheet)
-        return stills[min(tile, stills.count - 1)]
+        switch try await available(sheet) {
+        case .ready(let stills):
+            return stills[min(tile, stills.count - 1)]
+        case .decoded(let decoded):
+            return try await runBlocking(label: "ENP.trickplay") { try decoded.still(tile) }
+        }
     }
 
-    private func stills(of sheet: Int) async throws -> [Data] {
-        if let stills = sheets[sheet] { return stills }
-        if let task = loading[sheet] { return try await task.value }
-        let trickplay = index.trickplay
-        let url = trickplay.sheets[sheet]
-        let layout = SheetLayout(columns: trickplay.tileWidth, count: index.count(ofSheet: sheet), width: trickplay.width, height: trickplay.height)
-        let headers = headers
-        let logger = logger
-        let task = Task {
-            let started = ContinuousClock.now
-            let data = try await Self.fetch(url, headers: headers)
-            let stills = try await runBlocking(label: "ENP.trickplay") {
-                try Self.cut(data, layout: layout)
+    /// Readies `order`'s sheets one after another, until the task running it is cancelled. A
+    /// sheet that fails is left for the next request for it.
+    func prefetch(_ order: [Int]) async {
+        for sheet in order {
+            guard !Task.isCancelled else { return }
+            do {
+                if case .decoded = try await available(sheet), case .cutting(_, let cutting) = sheets[sheet] {
+                    await cutting.value
+                }
+            } catch {
+                logger.warning("Trickplay sheet \(sheet) not prefetched: \(error.localizedDescription)")
             }
-            logger.info("Trickplay sheet \(sheet): \(stills.count) thumbnails, \(stills.reduce(0) { $0 + $1.count } / 1024) KB, in \((ContinuousClock.now - started).formatted(.units(allowed: [.milliseconds])))")
-            return stills
         }
-        loading[sheet] = task
-        defer { loading[sheet] = nil }
-        let stills = try await task.value
-        sheets[sheet] = stills
-        return stills
+    }
+
+    /// The sheet's thumbnails once encoded, or else the decoded sheet, fetched first if need be.
+    private func available(_ sheet: Int) async throws -> Available {
+        while true {
+            switch sheets[sheet] {
+            case .ready(let stills):
+                return .ready(stills)
+            case .cutting(let decoded, _):
+                return .decoded(decoded)
+            case .loading(let task):
+                // `load` has moved the sheet on by the time this returns, or removed it and thrown.
+                _ = try await task.value
+            case nil:
+                sheets[sheet] = .loading(Task { try await self.load(sheet) })
+            }
+        }
+    }
+
+    private func load(_ sheet: Int) async throws -> DecodedSheet {
+        let started = ContinuousClock.now
+        let trickplay = index.trickplay
+        let layout = SheetLayout(columns: trickplay.tileWidth, count: index.count(ofSheet: sheet), width: trickplay.width, height: trickplay.height)
+        do {
+            let data = try await Self.fetch(trickplay.sheets[sheet], headers: headers)
+            let decoded = try await runBlocking(label: "ENP.trickplay") { try DecodedSheet(data, layout: layout) }
+            sheets[sheet] = .cutting(decoded, Task { await self.cutAll(sheet, decoded, started: started) })
+            return decoded
+        } catch {
+            sheets[sheet] = nil
+            throw error
+        }
+    }
+
+    private func cutAll(_ sheet: Int, _ decoded: DecodedSheet, started: ContinuousClock.Instant) async {
+        do {
+            let stills = try await runBlocking(label: "ENP.trickplay") { try decoded.stills() }
+            sheets[sheet] = .ready(stills)
+            logger.info("Trickplay sheet \(sheet): \(stills.count) thumbnails, \(stills.reduce(0) { $0 + $1.count } / 1024) KB, in \((ContinuousClock.now - started).formatted(.units(allowed: [.milliseconds])))")
+        } catch {
+            sheets[sheet] = nil
+            logger.error("Trickplay sheet \(sheet): \(error.localizedDescription)")
+        }
     }
 
     /// Where a sheet's thumbnails are.
@@ -136,23 +209,51 @@ actor TrickplayTileStore {
         case unencodable
     }
 
+    /// A sheet decoded, and how many of its thumbnails it holds whole. Immutable.
+    struct DecodedSheet: @unchecked Sendable {
+        let image: CGImage
+        let layout: SheetLayout
+        /// Thumbnails there are: the layout's count, or fewer when a last sheet cut down to the
+        /// rows it fills ends at its last whole thumbnail.
+        let count: Int
+
+        init(_ data: Data, layout: SheetLayout) throws {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+            else { throw CutError.undecodable }
+            var count = 0
+            while count < layout.count, Self.rect(count, layout).maxX <= CGFloat(image.width), Self.rect(count, layout).maxY <= CGFloat(image.height) {
+                count += 1
+            }
+            guard count > 0 else { throw CutError.noThumbnailInSheet(width: image.width, height: image.height) }
+            self.image = image
+            self.layout = layout
+            self.count = count
+        }
+
+        private static func rect(_ tile: Int, _ layout: SheetLayout) -> CGRect {
+            CGRect(x: tile % layout.columns * layout.width, y: tile / layout.columns * layout.height, width: layout.width, height: layout.height)
+        }
+
+        /// One thumbnail as a JPEG; past the last, the last.
+        func still(_ tile: Int) throws -> Data {
+            guard let still = image.cropping(to: Self.rect(min(max(0, tile), count - 1), layout)) else { throw CutError.unencodable }
+            return try TrickplayTileStore.encode(still)
+        }
+
+        /// Every thumbnail as a JPEG, row by row.
+        func stills() throws -> [Data] {
+            try (0..<count).map(still)
+        }
+    }
+
     /// Decodes a sheet and encodes each of its thumbnails, row by row, as a JPEG of its own. A last
     /// sheet cut down to the rows it fills ends at its last whole thumbnail.
     static func cut(_ data: Data, layout: SheetLayout) throws -> [Data] {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
-        else { throw CutError.undecodable }
-        var stills: [Data] = []
-        for tile in 0..<layout.count {
-            let rect = CGRect(x: tile % layout.columns * layout.width, y: tile / layout.columns * layout.height, width: layout.width, height: layout.height)
-            guard rect.maxX <= CGFloat(image.width), rect.maxY <= CGFloat(image.height), let still = image.cropping(to: rect) else { break }
-            stills.append(try encode(still))
-        }
-        guard !stills.isEmpty else { throw CutError.noThumbnailInSheet(width: image.width, height: image.height) }
-        return stills
+        try DecodedSheet(data, layout: layout).stills()
     }
 
-    private static func encode(_ image: CGImage) throws -> Data {
+    fileprivate static func encode(_ image: CGImage) throws -> Data {
         var smallest: Data?
         for quality in TrickplayRendition.qualities {
             let out = NSMutableData()

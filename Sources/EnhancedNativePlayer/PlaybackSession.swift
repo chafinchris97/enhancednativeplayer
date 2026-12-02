@@ -666,6 +666,7 @@ final class PlaybackSessionCore: Sendable {
                     logger.info("iframe.m3u8 withheld: no video asked for within \(Self.iFramePlaylistWaitSeconds) s, so the video variant was refused")
                     return Response(status: .notFound)
                 }
+                playlists.trickplay?.prefetch(fromPlaylistSeconds: startOffset.withLock { $0 } ?? 0)
                 return .playlist(text)
             case .iFrameInit:
                 guard let trickplay = playlists.trickplay else { return Response(status: .notFound) }
@@ -727,6 +728,7 @@ final class PlaybackSessionCore: Sendable {
 
     func shutdown() {
         context.token.cancel()
+        playlists.trickplay?.stop()
         stopSegments()
         context.file.close()
         directory.remove()
