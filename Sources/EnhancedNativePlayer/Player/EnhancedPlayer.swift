@@ -814,17 +814,13 @@ public final class EnhancedPlayer {
         Task { await self.prepareStart(item, session: session) }
     }
 
-    /// Puts the starting tracks and position in place, then plays if asked to.
+    /// Puts the starting tracks in place, then plays if asked to. The position needs no seek:
+    /// the media playlists start AVPlayer there (`EXT-X-START`, see `begin`).
     private func prepareStart(_ item: AVPlayerItem, session: EnhancedPlaybackSession) async {
         let applied = await applyStartSelection(to: item, session: session, after: nil)
         guard self.item === item else { return }
-        if let startPosition, startPosition > 0 {
-            let target = CMTime(seconds: max(0, startPosition - session.originSeconds), preferredTimescale: 600)
-            _ = await avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
-            guard self.item === item else { return }
-        }
-        // A track chosen while the others were applied, or during the seek, still counts as a
-        // starting track: until `isReady`, choices only go into `startSelection`.
+        // A track chosen while the others were applied still counts as a starting track:
+        // until `isReady`, choices only go into `startSelection`.
         // Nothing awaits between its return and `isReady`, so no choice falls in between.
         _ = await applyStartSelection(to: item, session: session, after: applied)
         guard self.item === item else { return }
