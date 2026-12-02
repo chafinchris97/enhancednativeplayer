@@ -402,7 +402,7 @@ public final class EnhancedPlayer {
     }
 
     /// How long the display type stays changed: put back sooner, AVKit's switch follows it back.
-    private static let captionHold: Duration = .seconds(1)
+    static let captionHold: Duration = .seconds(1)
 
     private func select(named name: String?, characteristic: AVMediaCharacteristic, in item: AVPlayerItem, using apply: ((AVMediaSelectionOption?, AVMediaSelectionGroup) -> Void)? = nil) async {
         // The groups only exist once the master playlist has been read.
@@ -808,7 +808,7 @@ public final class EnhancedPlayer {
         avPlayer.pause()
         avPlayer.replaceCurrentItem(with: item)
         forcedSubtitles?.stop()
-        forcedSubtitles = session.hasForcedSubtitles ? ForcedSubtitleSelector(session: session, player: avPlayer, item: item) : nil
+        forcedSubtitles = session.hasForcedSubtitles ? ForcedSubtitleSelector(session: session, player: avPlayer, item: item, captionOwner: captionOwner) : nil
         installRenderers(session: session, item: item, recreate: false)
         observe(item, session: session, master: master)
         Task { await self.prepareStart(item, session: session) }

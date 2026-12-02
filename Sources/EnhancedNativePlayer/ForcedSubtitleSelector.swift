@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 import Logging
+import MediaAccessibility
 
 /// Keeps the forced subtitle track for the selected audio's language on whenever no other
 /// track is. AVPlayer matches FORCED renditions on the audio's LANGUAGE and the audio renditions
@@ -10,7 +11,13 @@ import Logging
 ///
 /// AVPlayer's automatic selection criteria are on, but they don't override an explicit
 /// selection: it is the player's starting tracks and whatever is selected here,
-/// through the API or by the user after that. A forced track leaves the caption display type alone.
+/// through the API or by the user after that.
+///
+/// A forced track that replaces a regular one sets the caption display type to forced only for a
+/// moment, as a selection through the API does, so AVKit's switch reads off. Without it the switch
+/// can read on when the regular track went away without the menu: tvOS's skip back turns the
+/// track on for ten seconds, and once it ends the switch follows the user's setting, which can be
+/// always on while the switch said off.
 @MainActor
 final class ForcedSubtitleSelector {
     private let session: EnhancedPlaybackSession
@@ -24,9 +31,14 @@ final class ForcedSubtitleSelector {
     /// changes, a regular track is selected or subtitles are turned off through the API. Kept
     /// because AVPlayer drops the selection when the caption display type changes.
     private var chosen: String?
+    /// The subtitle track selected when the last change was looked at, nil for off.
+    private var shown: String?
+    /// Who this selector's player is to `CaptionDisplayType`.
+    private let captionOwner: UUID
 
-    init(session: EnhancedPlaybackSession, player: AVPlayer, item: AVPlayerItem) {
+    init(session: EnhancedPlaybackSession, player: AVPlayer, item: AVPlayerItem, captionOwner: UUID) {
         self.session = session
+        self.captionOwner = captionOwner
         logger = session.logger.category(.subtitles)
         self.player = player
         observer = NotificationCenter.default.addObserver(forName: AVPlayerItem.mediaSelectionDidChangeNotification, object: item, queue: .main) { [weak self] _ in
@@ -66,14 +78,22 @@ final class ForcedSubtitleSelector {
             guard let audio = selection.selectedMediaOption(in: audible)?.renditionName else { return }
             if let audioName, audioName != audio { self.chosen = nil }
             self.audioName = audio
+            let wasRegular = self.shown.map { !self.session.isForcedSubtitle(named: $0) } ?? false
+            self.shown = current
             if let current, !self.session.isForcedSubtitle(named: current) {
                 self.chosen = nil
                 return
             }
             let wanted = self.chosen ?? self.session.forcedSubtitleName(forAudioNamed: audio)
-            guard wanted != current else { return }
             let option = wanted.flatMap { name in legible.options.first { $0.renditionName == name } }
+            if wasRegular, option != nil {
+                CaptionDisplayType.shared.change(to: .forcedOnly, owner: self.captionOwner) {
+                    try? await Task.sleep(for: EnhancedPlayer.captionHold)
+                }
+            }
+            guard wanted != current else { return }
             logger.info("Forced subtitles for \(audio): \(option?.renditionName ?? "none")")
+            self.shown = option?.renditionName
             item.select(option, in: legible)
         }
     }
