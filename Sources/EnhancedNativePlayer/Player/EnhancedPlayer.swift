@@ -86,9 +86,11 @@ public final class EnhancedPlayer {
         set { selectAudio(newValue) }
     }
 
-    /// The subtitle track showing, nil when subtitles are off. Set it to one of
-    /// `subtitleTracks`, or to nil to turn subtitles off; a forced track for the audio's
-    /// language still shows. Before playback starts, that is what it starts with.
+    /// The subtitle track showing, nil when none is. Set it to one of `subtitleTracks`, forced
+    /// ones included (the system's subtitles menu doesn't list those), or to nil to turn
+    /// subtitles off. Whenever subtitles are off, by this or in the menu, the forced track for
+    /// the audio's language shows, and is what this returns. Before playback starts, that is
+    /// what it starts with.
     public var selectedSubtitleTrack: MediaTrack? {
         get { subtitleSelection }
         set { selectSubtitle(newValue) }
@@ -372,7 +374,8 @@ public final class EnhancedPlayer {
     }
 
     /// Selects the rendition, and sets the system caption display type the way the switch in
-    /// AVKit's subtitles menu does (always on for a track, forced only for off). The switch
+    /// AVKit's subtitles menu does (always on for a track, forced only for off
+    /// and for a forced track, which the menu doesn't list). The switch
     /// follows the display type, so it then shows the selection. The display type is the user's
     /// setting for every app, so it is put back shortly after.
     ///
@@ -389,9 +392,12 @@ public final class EnhancedPlayer {
     private func applyPendingSubtitle(to item: AVPlayerItem) {
         guard let (option, group) = pendingSubtitle, self.item === item, item.status == .readyToPlay else { return }
         pendingSubtitle = nil
-        CaptionDisplayType.shared.change(to: option == nil ? .forcedOnly : .alwaysOn, owner: captionOwner) {
+        // The menu doesn't list forced tracks: with one showing, its switch is off.
+        let showsInMenu = option?.hasMediaCharacteristic(.containsOnlyForcedSubtitles) == false
+        CaptionDisplayType.shared.change(to: showsInMenu ? .alwaysOn : .forcedOnly, owner: captionOwner) {
             try? await Task.sleep(for: Self.captionHold)
         }
+        forcedSubtitles?.choose(option?.renditionName)
         item.select(option, in: group)
     }
 
@@ -873,7 +879,12 @@ public final class EnhancedPlayer {
             toneMapper?.stop()
             toneMapper = nil
         }
-        guard let host, let overlay = host.playerViewController.contentOverlayView else { return }
+        guard let host else { return }
+        #if os(tvOS)
+        // Takes the forced tracks out of the menu; nil lists everything.
+        host.playerViewController.allowedSubtitleOptionLanguages = session.hasForcedSubtitles ? session.menuSubtitleLanguages : nil
+        #endif
+        guard let overlay = host.playerViewController.contentOverlayView else { return }
         // The SDR master's video is relabeled HDR: shown tone mapped over AVPlayer's picture.
         if playsSDRMaster, let color = session.sdrMasterSourceColor {
             let renderer = toneMapper ?? ToneMappedVideoRenderer(color: color, playerView: host.playerViewController.view, container: overlay, logger: log(.video))

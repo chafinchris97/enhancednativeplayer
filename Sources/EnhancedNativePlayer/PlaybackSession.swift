@@ -265,6 +265,9 @@ final class EnhancedPlaybackSession: Sendable {
 
     var hasForcedSubtitles: Bool { core.context.media.subtitles.contains(where: \.isForced) }
 
+    /// See `PlaylistBuilder.menuSubtitleLanguages()`.
+    var menuSubtitleLanguages: [String] { core.playlists.menuSubtitleLanguages() }
+
     var hasPGSTracks: Bool { core.context.media.subtitles.contains(where: \.isPGS) }
 
     var hasASSTracks: Bool { core.context.media.subtitles.contains(where: \.isASS) }

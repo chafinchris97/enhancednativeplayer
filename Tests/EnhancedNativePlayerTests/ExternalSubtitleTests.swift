@@ -348,6 +348,25 @@ struct PreferredSubtitleTests {
         #expect(builder.preferredSubtitleIndex(forAudio: 1, preferredLanguages: ["en-US", "ja"]) == nil)
     }
 
+    @Test func forcedRenditionsAreForcedAndNeverDefault() {
+        let builder = playlists(audio: ["jpn", "eng"], subtitles: [("eng", false), ("eng", true)])
+        // Even when chosen before playback: the player selects it.
+        let master = builder.master(start: StartSelection(subtitle: .track(1)))
+        let renditions = master.split(separator: "\n").filter { $0.contains("TYPE=SUBTITLES") }
+        #expect(renditions.map { $0.contains("FORCED=YES") } == [false, true])
+        #expect(!renditions[1].contains("DEFAULT=YES") && !renditions[1].contains("AUTOSELECT"))
+    }
+
+    @Test func theMenuListsEverythingButForcedTracks() {
+        let builder = playlists(audio: ["eng"], subtitles: [("eng", false), ("eng", true), ("eng", false), ("und", false)])
+        let languages = builder.subtitleLanguages()
+        let menu = Set(builder.menuSubtitleLanguages())
+        #expect(languages.map(menu.contains) == [true, false, true, true])
+        #expect(menu.isSuperset(of: ["de", "ja", "zh-Hans"]))
+        // Nothing but forced tracks: generated subtitles can still be listed.
+        #expect(playlists(audio: ["eng"], subtitles: [("eng", true)]).menuSubtitleLanguages().contains("en"))
+    }
+
     @Test func laterPreferencesAndNoMatch() {
         let builder = playlists(audio: ["jpn", "eng"], subtitles: [("fre", false), ("eng", true)])
         #expect(builder.preferredSubtitleIndex(forAudio: 0, preferredLanguages: ["en-US", "fr-FR"]) == 0)

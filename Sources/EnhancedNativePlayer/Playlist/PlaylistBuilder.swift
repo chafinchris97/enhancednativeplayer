@@ -82,7 +82,10 @@ struct PlaylistBuilder: Sendable {
             ]
             // AVPlayer turns a DEFAULT rendition on only if it may also autoselect it. The
             // others stay out of automatic selection.
-            if track.index == defaultSubtitle {
+            if track.isForced {
+                // To AVKit's switch subtitles are then off while it shows, so On selects a regular track.
+                attributes += ["DEFAULT=NO", "FORCED=YES"]
+            } else if track.index == defaultSubtitle {
                 attributes += ["AUTOSELECT=YES", "DEFAULT=YES"]
             } else {
                 attributes.append("DEFAULT=NO")
@@ -234,8 +237,9 @@ struct PlaylistBuilder: Sendable {
     /// LANGUAGE for each subtitle track. The first non-forced track of a language gets the real tag
     /// so the menu and the system's language preference see the language. The menu labels an option
     /// from LANGUAGE alone, so forced tracks, later tracks of the same language, and a track with no
-    /// known language carry their NAME instead to stay apart. No rendition is marked FORCED: AVPlayer
-    /// would only show one when the audio's LANGUAGE matched, and the audio renditions carry none.
+    /// known language carry their NAME instead to stay apart. Forced tracks are also marked
+    /// FORCED. AVPlayer turns one on by itself only when the audio's LANGUAGE matches, and the
+    /// audio renditions carry none, so the player selects it.
     func subtitleLanguages() -> [String] {
         let names = subtitleNames()
         var taken = Set<String>()
@@ -244,6 +248,18 @@ struct PlaylistBuilder: Sendable {
             return taken.insert(tag).inserted ? tag : names[track.index]
         }
     }
+
+    /// The languages the subtitles menu may list: every language there is, so subtitles the system
+    /// generates stay, and the LANGUAGE of every regular track. A forced track's LANGUAGE is its
+    /// NAME, which is neither, so the menu leaves it out. Empty hides the menu, so never that.
+    func menuSubtitleLanguages() -> [String] {
+        let regular = zip(media.subtitles, subtitleLanguages()).filter { !$0.0.isForced }.map(\.1)
+        return uniqued(regular + Self.allLanguages)
+    }
+
+    private static let allLanguages: [String] = Array(Set(
+        Locale.LanguageCode.isoLanguageCodes.map(\.identifier) + Locale.availableIdentifiers.map { Locale(identifier: $0).identifier(.bcp47) }
+    ))
 
     private func uniqueNames(_ tracks: [(language: String?, title: String?, codec: String)]) -> [String] {
         var seen: [String: Int] = [:]

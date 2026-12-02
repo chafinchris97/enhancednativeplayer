@@ -1,12 +1,12 @@
 @preconcurrency import AVFoundation
 import Logging
 
-/// Turns on the forced subtitle track for the selected audio's language. The renditions carry
-/// no FORCED attribute, since AVPlayer matches forced tracks on the audio's LANGUAGE and the
-/// audio renditions carry none, so the selection is made by hand: once the item is ready to play, and
-/// when the audio changes after that, while subtitles are off or on a forced track. A track the
-/// user picked is left alone. Nothing is selected while the item loads: a selection change then
-/// can leave AVPlayer without its track list (no Dolby Vision profile, no video info) until a seek.
+/// Keeps the forced subtitle track for the selected audio's language on whenever no other
+/// track is. AVPlayer matches FORCED renditions on the audio's LANGUAGE and the audio renditions
+/// carry none, so the selection is made by hand: once the item is ready to play, and after that
+/// whenever subtitles are turned off, or the audio changes while a forced track is on. A regular
+/// track is left alone, and so is a forced one chosen through the API until the audio changes.
+/// Nothing is selected while the item loads: a selection change then can leave AVPlayer without its track list (no Dolby Vision profile, no video info) until a seek.
 ///
 /// AVPlayer's automatic selection criteria are on, but they don't override an explicit
 /// selection: it is the player's starting tracks and whatever is selected here,
@@ -20,6 +20,10 @@ final class ForcedSubtitleSelector {
     private var audioName: String?
     private var task: Task<Void, Never>?
     private var isReady = false
+    /// The forced track chosen through the API, on instead of the audio's until the audio
+    /// changes, a regular track is selected or subtitles are turned off through the API. Kept
+    /// because AVPlayer drops the selection when the caption display type changes.
+    private var chosen: String?
 
     init(session: EnhancedPlaybackSession, player: AVPlayer, item: AVPlayerItem) {
         self.session = session
@@ -35,6 +39,11 @@ final class ForcedSubtitleSelector {
         guard !isReady else { return }
         isReady = true
         update(item)
+    }
+
+    /// Called when a subtitle track, or nil for off, is selected through the API.
+    func choose(_ name: String?) {
+        chosen = name.flatMap { session.isForcedSubtitle(named: $0) ? $0 : nil }
     }
 
     func stop() {
@@ -54,11 +63,14 @@ final class ForcedSubtitleSelector {
             else { return }
             let selection = item.currentMediaSelection
             let current = selection.selectedMediaOption(in: legible)?.renditionName
-            guard let audio = selection.selectedMediaOption(in: audible)?.renditionName, audio != self.audioName else { return }
+            guard let audio = selection.selectedMediaOption(in: audible)?.renditionName else { return }
+            if let audioName, audioName != audio { self.chosen = nil }
             self.audioName = audio
-            // A track the user picked is left alone.
-            if let current, !self.session.isForcedSubtitle(named: current) { return }
-            let wanted = self.session.forcedSubtitleName(forAudioNamed: audio)
+            if let current, !self.session.isForcedSubtitle(named: current) {
+                self.chosen = nil
+                return
+            }
+            let wanted = self.chosen ?? self.session.forcedSubtitleName(forAudioNamed: audio)
             guard wanted != current else { return }
             let option = wanted.flatMap { name in legible.options.first { $0.renditionName == name } }
             logger.info("Forced subtitles for \(audio): \(option?.renditionName ?? "none")")
