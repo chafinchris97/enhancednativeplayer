@@ -7,48 +7,91 @@ import Testing
 struct CaptionDisplayTypeTests {
     private final class Setting { var value = MACaptionAppearanceDisplayType.forcedOnly }
     private let setting = Setting()
+    private let defaults: UserDefaults
     private let captions: CaptionDisplayType
     private let owner = UUID()
 
     init() {
         let setting = setting
-        captions = CaptionDisplayType(get: { setting.value }, set: { setting.value = $0 })
+        let suite = "CaptionDisplayTypeTests.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        captions = CaptionDisplayType(get: { setting.value }, set: { setting.value = $0 }, defaults: defaults)
     }
 
-    private func forever() async { try? await Task.sleep(for: .seconds(60)) }
+    private func relaunch() -> CaptionDisplayType {
+        let setting = setting
+        return CaptionDisplayType(get: { setting.value }, set: { setting.value = $0 }, defaults: defaults)
+    }
 
-    @Test func holdsTheChangeThenPutsItBack() async {
-        let (held, release) = AsyncStream<Void>.makeStream()
-        captions.change(to: .alwaysOn, owner: owner) { for await _ in held {} }
-        await Task.yield()
+    @Test func keepsTheChangeUntilPutBack() {
+        captions.change(to: .alwaysOn, owner: owner)
         #expect(setting.value == .alwaysOn)
-        release.finish()
-        for _ in 0..<200 where setting.value != .forcedOnly { try? await Task.sleep(for: .milliseconds(10)) }
+        captions.restore(owner: owner)
         #expect(setting.value == .forcedOnly)
     }
 
     @Test func overlappingChangesPutBackTheFirstOriginal() {
         setting.value = .automatic
-        captions.change(to: .alwaysOn, owner: owner, hold: forever)
-        captions.change(to: .forcedOnly, owner: owner, hold: forever)
+        captions.change(to: .alwaysOn, owner: owner)
+        captions.change(to: .forcedOnly, owner: owner)
         #expect(setting.value == .forcedOnly)
-        captions.restoreNow(owner: owner)
+        captions.restore(owner: owner)
         #expect(setting.value == .automatic)
     }
 
-    @Test func aChoiceTheUserMakesDuringTheHoldIsKept() {
+    @Test func aChoiceTheUserMakesDuringPlaybackIsKept() {
         setting.value = .automatic
-        captions.change(to: .alwaysOn, owner: owner, hold: forever)
+        captions.change(to: .alwaysOn, owner: owner)
         setting.value = .forcedOnly
-        captions.restoreNow(owner: owner)
+        captions.restore(owner: owner)
         #expect(setting.value == .forcedOnly)
     }
 
     @Test func anotherPlayersChangeIsLeftInPlace() {
-        captions.change(to: .alwaysOn, owner: owner, hold: forever)
-        captions.restoreNow(owner: UUID())
+        captions.change(to: .alwaysOn, owner: owner)
+        captions.restore(owner: UUID())
         #expect(setting.value == .alwaysOn)
-        captions.restoreNow(owner: owner)
+        captions.restore(owner: owner)
         #expect(setting.value == .forcedOnly)
+    }
+
+    @Test func leavingPutsItBackAndReturningSetsItAgain() {
+        captions.change(to: .alwaysOn, owner: owner)
+        captions.suspend(owner: owner)
+        #expect(setting.value == .forcedOnly)
+        captions.resume(owner: owner)
+        #expect(setting.value == .alwaysOn)
+        captions.restore(owner: owner)
+        #expect(setting.value == .forcedOnly)
+    }
+
+    @Test func aChoiceTheUserMadeBeforeLeavingIsNotSetAgain() {
+        captions.change(to: .alwaysOn, owner: owner)
+        setting.value = .automatic
+        captions.suspend(owner: owner)
+        captions.resume(owner: owner)
+        #expect(setting.value == .automatic)
+    }
+
+    @Test func aLaunchAfterAKilledPlaybackPutsItBack() {
+        captions.change(to: .alwaysOn, owner: owner)
+        _ = relaunch()
+        #expect(setting.value == .forcedOnly)
+    }
+
+    @Test func aLaunchKeepsWhatTheUserChoseAfterAKilledPlayback() {
+        captions.change(to: .alwaysOn, owner: owner)
+        setting.value = .automatic
+        _ = relaunch()
+        #expect(setting.value == .automatic)
+    }
+
+    @Test func aLaunchAfterAnEndedPlaybackChangesNothing() {
+        captions.change(to: .alwaysOn, owner: owner)
+        captions.restore(owner: owner)
+        setting.value = .alwaysOn
+        _ = relaunch()
+        #expect(setting.value == .alwaysOn)
     }
 }

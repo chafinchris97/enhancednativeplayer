@@ -177,6 +177,9 @@ public final class EnhancedPlayer {
             let logger = self.logger.category(.player)
             Task.detached(priority: .utility) { SessionCache.removeStale(in: base, logger: logger) }
         }
+        // Likewise a caption display type it changed: made at first use, the shared instance
+        // puts that back.
+        _ = CaptionDisplayType.shared
     }
 
     private static let sweptCacheDirectories = Mutex<Set<String>>([])
@@ -377,7 +380,7 @@ public final class EnhancedPlayer {
     /// AVKit's subtitles menu does (always on for a track, forced only for off
     /// and for a forced track, which the menu doesn't list). The switch
     /// follows the display type, so it then shows the selection. The display type is the user's
-    /// setting for every app, so it is put back shortly after.
+    /// setting for every app, so it is put back when this playback ends or the app leaves.
     ///
     /// Nothing is selected while the item loads: a selection made then doesn't hold against
     /// AVPlayer's automatic criteria, which go by the user's display type. It waits for the item
@@ -394,15 +397,10 @@ public final class EnhancedPlayer {
         pendingSubtitle = nil
         // The menu doesn't list forced tracks: with one showing, its switch is off.
         let showsInMenu = option?.hasMediaCharacteristic(.containsOnlyForcedSubtitles) == false
-        CaptionDisplayType.shared.change(to: showsInMenu ? .alwaysOn : .forcedOnly, owner: captionOwner) {
-            try? await Task.sleep(for: Self.captionHold)
-        }
+        CaptionDisplayType.shared.change(to: showsInMenu ? .alwaysOn : .forcedOnly, owner: captionOwner)
         forcedSubtitles?.choose(option?.renditionName)
         item.select(option, in: group)
     }
-
-    /// How long the display type stays changed: put back sooner, AVKit's switch follows it back.
-    static let captionHold: Duration = .seconds(1)
 
     private func select(named name: String?, characteristic: AVMediaCharacteristic, in item: AVPlayerItem, using apply: ((AVMediaSelectionOption?, AVMediaSelectionGroup) -> Void)? = nil) async {
         // The groups only exist once the master playlist has been read.
@@ -685,7 +683,7 @@ public final class EnhancedPlayer {
         avPlayer.replaceCurrentItem(with: nil)
         item = nil
         pendingSubtitle = nil
-        CaptionDisplayType.shared.restoreNow(owner: captionOwner)
+        CaptionDisplayType.shared.restore(owner: captionOwner)
         appliedMetadata = nil
         appliedChapters = nil
         chapterPictureRun?.token.cancel()
@@ -793,7 +791,7 @@ public final class EnhancedPlayer {
         isReady = false
         pendingSubtitle = nil
         // The new item loads under the user's own display type.
-        CaptionDisplayType.shared.restoreNow(owner: captionOwner)
+        CaptionDisplayType.shared.restore(owner: captionOwner)
         let item = AVPlayerItem(url: master)
         // Segments reach AVPlayer at the source's pace, not all at once, and by default it
         // then holds playback until about 10 s are loaded. The engine itself produces further
@@ -808,7 +806,7 @@ public final class EnhancedPlayer {
         avPlayer.pause()
         avPlayer.replaceCurrentItem(with: item)
         forcedSubtitles?.stop()
-        forcedSubtitles = session.hasForcedSubtitles ? ForcedSubtitleSelector(session: session, player: avPlayer, item: item, captionOwner: captionOwner) : nil
+        forcedSubtitles = session.hasForcedSubtitles ? ForcedSubtitleSelector(session: session, player: avPlayer, item: item) : nil
         installRenderers(session: session, item: item, recreate: false)
         observe(item, session: session, master: master)
         Task { await self.prepareStart(item, session: session) }
@@ -1083,8 +1081,8 @@ public final class EnhancedPlayer {
         background?.end()
         background = BackgroundStay(errors: item?.errorLog()?.events.count ?? 0)
         recovering = true
-        // The app may be suspended or killed before the hold ends.
-        CaptionDisplayType.shared.restoreNow(owner: captionOwner)
+        // The user's display type is theirs while the app is away, and if it is killed there.
+        CaptionDisplayType.shared.suspend(owner: captionOwner)
     }
 
     /// The server doesn't answer while the app is suspended, and may have lost its socket.
@@ -1092,6 +1090,7 @@ public final class EnhancedPlayer {
     /// doesn't ask again once the server is back: it waits forever, without an error. So the
     /// server gets a new socket and AVPlayer a new item, at the same place.
     private func willEnterForeground() {
+        CaptionDisplayType.shared.resume(owner: captionOwner)
         guard let background else { return }
         self.background = nil
         background.end()
