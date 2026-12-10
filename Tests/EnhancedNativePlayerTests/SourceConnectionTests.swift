@@ -90,6 +90,28 @@ struct SourceConnectionTests {
         #expect(server.requests == 5)
     }
 
+    @Test func aSubtitleReaderSkipsTheBlocksBetweenItsSamples() async throws {
+        let server = try await KeepAliveServer(file: file)
+        defer { server.stop() }
+        let remote = try await openFile(server)
+        defer { remote.close() }
+        let reader = remote.makeReader(role: .subtitles)
+        defer { remote.closeReader(reader) }
+        // A few blocks apart, as an MP4 text track's samples are: each is a range of its own.
+        let samples = [100, 105, 111, 114, 120]
+        for index in samples {
+            let data = try remote.block(index, for: reader, token: CancellationToken())
+            #expect(data == file[index * blockSize..<(index + 1) * blockSize], "block \(index)")
+        }
+        #expect(server.bytesServed <= (samples.count + 1) * blockSize)
+        // Reading on, it still asks for more than a block at a time.
+        let before = server.requests
+        for index in 200..<230 {
+            _ = try remote.block(index, for: reader, token: CancellationToken())
+        }
+        #expect(server.requests - before < 15)
+    }
+
     @Test func aThrottlingServerIsWaitedFor() async throws {
         let server = try await KeepAliveServer(file: file) { request, range in
             range.end != nil && request == 1 ? .throttle(retryAfter: "1") : .serve
@@ -197,6 +219,9 @@ final class KeepAliveServer: @unchecked Sendable {
 
     var connections: Int { lock.withLock { connectionCount } }
     var requests: Int { lock.withLock { requestCount } }
+    /// Body bytes of the ranges with an end; the open-ended one at the start reads as far as it is read.
+    var bytesServed: Int { lock.withLock { boundedBytes } }
+    private var boundedBytes = 0
 
     init(file: Data, answer: @escaping @Sendable (Int, Range) -> Answer = { _, _ in .serve }) async throws {
         self.file = file
@@ -264,6 +289,7 @@ final class KeepAliveServer: @unchecked Sendable {
         }
         let stop = min(file.count, range.end ?? file.count)
         let body = file[start..<stop]
+        if range.end != nil { lock.withLock { boundedBytes += body.count } }
         let ok = Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes \(start)-\(stop - 1)/\(file.count)\r\nContent-Length: \(body.count)\r\n\r\n".utf8)
         switch answer(number, range) {
         case .serve:

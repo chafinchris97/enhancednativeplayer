@@ -382,9 +382,16 @@ final class RemoteFile: @unchecked Sendable {
     }
 
     /// Whether a reader wanting `index` should wait on this connection.
+    ///
+    /// A bounded connection brings only the range it asked for and the block after it, which
+    /// its next range carries on from. Further on, a new range on its kept-open socket costs
+    /// a round trip, where reading through costs every block between: an MP4 subtitle track's
+    /// samples lie a few blocks apart, and read through, each segment would download the
+    /// whole stretch of the file it covers.
     private func isBringing(_ fetch: Fetch, _ index: Int) -> Bool {
-        !fetch.retired && fetch.demand >= 0 && index >= fetch.position
-            && index <= fetch.position + (fetch.epoch < seekEpoch ? seekReach : reach)
+        guard !fetch.retired, fetch.demand >= 0, index >= fetch.position else { return false }
+        if fetch.bounded { return index <= max(fetch.position, fetch.requestEnd) }
+        return index <= fetch.position + (fetch.epoch < seekEpoch ? seekReach : reach)
     }
 
     /// A reader got block `index` from the cache. The next block it lacks, if close, should
