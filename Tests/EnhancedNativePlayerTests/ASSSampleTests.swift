@@ -92,4 +92,136 @@ struct ASSSampleTests {
         #expect(ASSSamples.merged([[ASSSamples.Piece(start: 0, duration: 1, frame: empty)], [ASSSamples.Piece(start: 1, duration: 1, frame: a)]]).count == 2)
         #expect(ASSSamples.merged([[ASSSamples.Piece(start: 0, duration: 1, frame: empty)], [ASSSamples.Piece(start: 1, duration: 1, frame: empty)]]).count == 1)
     }
+
+    private func solidBGRA(width: Int, height: Int, b: UInt8, g: UInt8, r: UInt8, a: UInt8) -> CGImage {
+        let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        )!
+        context.setFillColor(CGColor(
+            colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+            components: [CGFloat(r) / 255, CGFloat(g) / 255, CGFloat(b) / 255, CGFloat(a) / 255]
+        )!)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()!
+    }
+
+    @Test func reusedPooledBufferClearsPreviousDirtyRect() throws {
+        let factory = ASSSampleBufferFactory()
+        let firstImage = solidBGRA(width: 20, height: 10, b: 0, g: 255, r: 0, a: 255)
+        let secondImage = solidBGRA(width: 16, height: 12, b: 255, g: 0, r: 0, a: 255)
+        // Release the first sample so the pool can recycle its pixel buffer for the second one.
+        do {
+            let first = try #require(factory.sample(
+                for: ASSRenderedFrame(image: firstImage, rect: CGRect(x: 10, y: 10, width: 20, height: 10)),
+                width: 100, height: 80, start: 0, duration: 1
+            ))
+            _ = first
+        }
+        let second = try #require(factory.sample(
+            for: ASSRenderedFrame(image: secondImage, rect: CGRect(x: 50, y: 40, width: 16, height: 12)),
+            width: 100, height: 80, start: 1, duration: 1
+        ))
+        let buffer = try #require(CMSampleBufferGetImageBuffer(second))
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        let base = try #require(CVPixelBufferGetBaseAddress(buffer)).assumingMemoryBound(to: UInt8.self)
+        let row = CVPixelBufferGetBytesPerRow(buffer)
+        func pixel(_ x: Int, _ y: Int) -> (b: UInt8, g: UInt8, r: UInt8, a: UInt8) {
+            let p = base + y * row + x * 4
+            return (p[0], p[1], p[2], p[3])
+        }
+        // New rect has opaque blue pixels; old rect is completely cleared.
+        #expect(pixel(55, 45) == (255, 0, 0, 255))
+        #expect(pixel(15, 15) == (0, 0, 0, 0))
+    }
+
+    @Test func streamSamplesEmitsAnimatedFramesAndCoalescesStillRuns() async throws {
+        let header = Array("""
+        [Script Info]
+        ScriptType: v4.00+
+        PlayResX: 320
+        PlayResY: 180
+        YCbCr Matrix: None
+
+        [V4+ Styles]
+        Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+        Style: Default,Helvetica,36,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,10,10,10,1
+
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+
+        """.utf8)
+        let engine = try #require(ASSRenderEngine(header: header, fonts: [], videoMatrix: .bt709, workerCount: 1))
+        engine.set(layout: .init(frameWidth: 320, frameHeight: 180, video: CGRect(x: 0, y: 0, width: 320, height: 180), storageWidth: 320, storageHeight: 180))
+        // Animated move for the first 3 frames (0..125 ms), then nothing (empty) for the last 3 frames.
+        engine.add([
+            ASSEvent(startMilliseconds: 0, durationMilliseconds: 120, data: Array("0,0,Default,,0,0,0,,{\\move(40,90,280,90)}X".utf8)),
+        ])
+        let frames: [Int64] = [0, 417_083, 834_167, 1_251_250, 1_668_333, 2_085_417]
+        let end: Int64 = 2_502_500
+        let delivered = await withCheckedContinuation { (done: CheckedContinuation<[(Int64, Int64)], Never>) in
+            let spans = Mutex<[(Int64, Int64)]>([])
+            engine.streamSamples(
+                frames, end: end, width: 320, height: 180,
+                onSample: { _, item in
+                    spans.withLock { $0.append((item.start, item.end)) }
+                },
+                completion: { _ in
+                    done.resume(returning: spans.withLock { $0 })
+                }
+            )
+        }
+        // First 3 frames each moved -> 3 separate samples; last 3 empty frames coalesced -> 1 sample.
+        #expect(delivered.count == 4)
+        #expect(delivered[0] == (0, 417_083))
+        #expect(delivered[1] == (417_083, 834_167))
+        #expect(delivered[2] == (834_167, 1_251_250))
+        #expect(delivered[3] == (1_251_250, 2_502_500))
+    }
+
+    @Test func streamSamplesStopsEarlyWhenCancelled() async throws {
+        let header = Array("""
+        [Script Info]
+        ScriptType: v4.00+
+        PlayResX: 320
+        PlayResY: 180
+        YCbCr Matrix: None
+
+        [V4+ Styles]
+        Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+        Style: Default,Helvetica,36,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,10,10,10,1
+
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+
+        """.utf8)
+        let engine = try #require(ASSRenderEngine(header: header, fonts: [], videoMatrix: .bt709, workerCount: 1))
+        engine.set(layout: .init(frameWidth: 320, frameHeight: 180, video: CGRect(x: 0, y: 0, width: 320, height: 180), storageWidth: 320, storageHeight: 180))
+        engine.add([
+            ASSEvent(startMilliseconds: 0, durationMilliseconds: 5000, data: Array("0,0,Default,,0,0,0,,{\\move(40,90,280,90)}X".utf8)),
+        ])
+        let frames: [Int64] = (0..<12).map { Int64($0) * 417_083 }
+        let checks = Mutex(0)
+        let count = await withCheckedContinuation { (done: CheckedContinuation<Int, Never>) in
+            let received = Mutex(0)
+            engine.streamSamples(
+                frames, end: 5_005_000, width: 320, height: 180,
+                shouldStop: { _ in
+                    checks.withLock { n in
+                        n += 1
+                        return n > 3
+                    }
+                },
+                onSample: { _, _ in
+                    received.withLock { $0 += 1 }
+                },
+                completion: { _ in
+                    done.resume(returning: received.withLock { $0 })
+                }
+            )
+        }
+        #expect(count == 2)
+    }
 }

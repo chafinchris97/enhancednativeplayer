@@ -105,4 +105,11 @@ struct ASSTests {
         #expect(red >> 16 & 0xFF > 0)
         #expect(red & 0xFF == 0)
     }
+
+    @Test func readOrderParsesLeadingNumber() {
+        #expect(event(0, "a", start: 0, duration: 100).readOrder == 0)
+        #expect(event(42, "a", start: 0, duration: 100).readOrder == 42)
+        #expect(ASSEvent(startMilliseconds: 0, durationMilliseconds: 100, data: Array("abc,0,Default".utf8)).readOrder == nil)
+        #expect(ASSEvent(startMilliseconds: 0, durationMilliseconds: 100, data: Array(",0,Default".utf8)).readOrder == nil)
+    }
 }

@@ -82,13 +82,25 @@ enum ASSSamples {
     struct Batch: @unchecked Sendable {
         var samples: [CMSampleBuffer]
     }
+
+    /// One rendered run's sample buffer streamed from the render queue to the main thread.
+    struct Delivered: @unchecked Sendable {
+        var sample: CMSampleBuffer
+        var start: Int64
+        var end: Int64
+    }
 }
 
 /// Draws rendered frames into IOSurface-backed BGRA buffers the size of the overlay, in
 /// pixels, and wraps them as sample buffers timed on the playlist timeline. Not thread-safe.
 final class ASSSampleBufferFactory {
     private static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    private static let bgraBitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+    /// Per-buffer attachment holding the last drawn pixel rect `(x, y, w, h)` as four `Int32`s,
+    /// so reused pooled buffers only clear what the previous frame actually wrote.
+    private static let dirtyRectKey = "ENP.ASSDirtyRect"
     private var pool: CVPixelBufferPool?
+    private var formatDescription: CMVideoFormatDescription?
     private var size = (width: 0, height: 0)
     /// The transparent buffer every run without text shares.
     private var empty: CVPixelBuffer?
@@ -98,6 +110,7 @@ final class ASSSampleBufferFactory {
         if size != (width, height) {
             size = (width, height)
             pool = nil
+            formatDescription = nil
             empty = nil
             let attributes: [CFString: Any] = [
                 kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
@@ -115,8 +128,12 @@ final class ASSSampleBufferFactory {
             buffer = empty
         }
         guard let buffer else { return nil }
-        var format: CMVideoFormatDescription?
-        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer, formatDescriptionOut: &format) == noErr, let format else { return nil }
+        if formatDescription.map({ !CMVideoFormatDescriptionMatchesImageBuffer($0, imageBuffer: buffer) }) ?? true {
+            var format: CMVideoFormatDescription?
+            guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer, formatDescriptionOut: &format) == noErr, let format else { return nil }
+            formatDescription = format
+        }
+        guard let format = formatDescription else { return nil }
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: duration, timescale: 10_000_000),
             presentationTimeStamp: CMTime(value: start, timescale: 10_000_000),
@@ -134,20 +151,100 @@ final class ASSSampleBufferFactory {
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &created) == kCVReturnSuccess, let buffer = created else { return nil }
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
         let width = CVPixelBufferGetWidth(buffer)
         let height = CVPixelBufferGetHeight(buffer)
-        guard let context = CGContext(
-            data: CVPixelBufferGetBaseAddress(buffer), width: width, height: height, bitsPerComponent: 8,
-            bytesPerRow: CVPixelBufferGetBytesPerRow(buffer), space: Self.colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        ) else { return nil }
-        context.clear(CGRect(x: 0, y: 0, width: width, height: height))
-        if let image {
-            // Bitmap contexts put y = 0 at the bottom row.
-            context.draw(image, in: CGRect(x: rect.minX, y: CGFloat(height) - rect.maxY, width: rect.width, height: rect.height))
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+
+        // First use clears the whole surface; reuse clears only the rect the last frame dirtied.
+        if let previous = Self.dirtyRect(of: buffer) {
+            Self.clear(base: base, bytesPerRow: bytesPerRow, width: width, height: height, rect: previous)
+        } else {
+            memset(base, 0, bytesPerRow * height)
+            CVBufferSetAttachment(buffer, kCVImageBufferCGColorSpaceKey, Self.colorSpace, .shouldPropagate)
         }
-        CVBufferSetAttachment(buffer, kCVImageBufferCGColorSpaceKey, Self.colorSpace, .shouldPropagate)
+
+        var nextDirty: (Int, Int, Int, Int) = (0, 0, 0, 0)
+        if let image {
+            let canvas = CGRect(x: 0, y: 0, width: width, height: height)
+            let clipped = rect.integral.intersection(canvas)
+            if !clipped.isNull, clipped.width > 0, clipped.height > 0 {
+                nextDirty = (Int(clipped.minX), Int(clipped.minY), Int(clipped.width), Int(clipped.height))
+                if !Self.copyDirect(image, into: base, bytesPerRow: bytesPerRow, width: width, height: height, at: rect) {
+                    guard let context = CGContext(
+                        data: base, width: width, height: height, bitsPerComponent: 8,
+                        bytesPerRow: bytesPerRow, space: Self.colorSpace,
+                        bitmapInfo: Self.bgraBitmapInfo.rawValue
+                    ) else { return nil }
+                    context.setBlendMode(.copy)
+                    // Bitmap contexts put y = 0 at the bottom row.
+                    context.draw(image, in: CGRect(x: rect.minX, y: CGFloat(height) - rect.maxY, width: rect.width, height: rect.height))
+                }
+            }
+        }
+        Self.setDirtyRect(nextDirty, on: buffer)
         return buffer
+    }
+
+    /// Copies premultiplied BGRA32 rows straight from `image` into the pixel buffer when the
+    /// format and integer placement match, skipping Core Graphics's colour/blend pipeline.
+    private static func copyDirect(_ image: CGImage, into base: UnsafeMutableRawPointer, bytesPerRow: Int, width: Int, height: Int, at rect: CGRect) -> Bool {
+        guard image.bitsPerComponent == 8, image.bitsPerPixel == 32, image.bitmapInfo == bgraBitmapInfo,
+              rect.minX.rounded() == rect.minX, rect.minY.rounded() == rect.minY,
+              Int(rect.width) == image.width, Int(rect.height) == image.height,
+              let cfData = image.dataProvider?.data
+        else { return false }
+        let srcBytesPerRow = image.bytesPerRow
+        let srcLength = CFDataGetLength(cfData)
+        guard let srcBase = CFDataGetBytePtr(cfData), srcLength >= srcBytesPerRow * (image.height - 1) + image.width * 4 else { return false }
+        let x0 = Int(rect.minX), y0 = Int(rect.minY)
+        let srcX = max(0, -x0), srcY = max(0, -y0)
+        let dstX = max(0, x0), dstY = max(0, y0)
+        let copyW = min(image.width - srcX, width - dstX)
+        let copyH = min(image.height - srcY, height - dstY)
+        guard copyW > 0, copyH > 0 else { return true }
+        let rowBytes = copyW * 4
+        let dst = base.assumingMemoryBound(to: UInt8.self)
+        for row in 0..<copyH {
+            memcpy(
+                dst + (dstY + row) * bytesPerRow + dstX * 4,
+                srcBase + (srcY + row) * srcBytesPerRow + srcX * 4,
+                rowBytes
+            )
+        }
+        return true
+    }
+
+    private static func clear(base: UnsafeMutableRawPointer, bytesPerRow: Int, width: Int, height: Int, rect: (x: Int, y: Int, w: Int, h: Int)) {
+        let x = max(0, min(rect.x, width))
+        let y = max(0, min(rect.y, height))
+        let w = min(rect.w, width - x)
+        let h = min(rect.h, height - y)
+        guard w > 0, h > 0 else { return }
+        let dst = base.assumingMemoryBound(to: UInt8.self)
+        if x == 0, w == width {
+            memset(dst + y * bytesPerRow, 0, h * bytesPerRow)
+        } else {
+            let rowBytes = w * 4
+            for row in y..<(y + h) {
+                memset(dst + row * bytesPerRow + x * 4, 0, rowBytes)
+            }
+        }
+    }
+
+    private static func dirtyRect(of buffer: CVPixelBuffer) -> (x: Int, y: Int, w: Int, h: Int)? {
+        guard let raw = CVBufferCopyAttachment(buffer, dirtyRectKey as CFString, nil), CFGetTypeID(raw) == CFDataGetTypeID() else { return nil }
+        let data = unsafeDowncast(raw, to: CFData.self)
+        guard CFDataGetLength(data) == MemoryLayout<Int32>.size * 4, let ptr = CFDataGetBytePtr(data) else { return nil }
+        return ptr.withMemoryRebound(to: Int32.self, capacity: 4) {
+            (Int($0[0]), Int($0[1]), Int($0[2]), Int($0[3]))
+        }
+    }
+
+    private static func setDirtyRect(_ rect: (Int, Int, Int, Int), on buffer: CVPixelBuffer) {
+        var values: [Int32] = [Int32(rect.0), Int32(rect.1), Int32(rect.2), Int32(rect.3)]
+        let data = Data(bytes: &values, count: MemoryLayout<Int32>.size * 4)
+        CVBufferSetAttachment(buffer, dirtyRectKey as CFString, data as CFData, .shouldNotPropagate)
     }
 }
 
@@ -203,6 +300,52 @@ final class ASSRenderEngine: @unchecked Sendable {
                 )
             }
         }
+
+        /// Renders `frames` and hands each run's sample to `emit` as soon as the run closes
+        /// (when the next frame differs, or at the end of `frames`). Still stretches stay one
+        /// sample; animated frames go out one by one instead of waiting for the whole stretch.
+        func streamPieces(
+            _ frames: [Int64], end: Int64, width: Int, height: Int, generation: Int,
+            shouldStop: () -> Bool,
+            emit: (ASSSamples.Delivered) -> Void
+        ) {
+            let cached = cache.generation == generation ? cache.frames : [:]
+            var kept: [Int64: ASSRenderedFrame] = [:]
+            var runStart: Int64?
+            var runEnd: Int64 = 0
+            var runFrame: ASSRenderedFrame?
+            var stopped = false
+
+            for (index, frame) in frames.enumerated() {
+                if shouldStop() {
+                    stopped = true
+                    break
+                }
+                let next = index + 1 < frames.count ? frames[index + 1] : end
+                guard next > frame else { continue }
+                let time = ASSTime.milliseconds(ticks: frame)
+                let image = cached[time] ?? renderer.render(atMilliseconds: time)
+                kept[time] = image
+                if let existing = runFrame, existing.image === image.image {
+                    runEnd = next
+                } else {
+                    if let start = runStart, let existing = runFrame,
+                       let sample = factory.sample(for: existing, width: width, height: height, start: start, duration: runEnd - start) {
+                        emit(ASSSamples.Delivered(sample: sample, start: start, end: runEnd))
+                    }
+                    runStart = frame
+                    runEnd = next
+                    runFrame = image
+                }
+            }
+            if !stopped, let start = runStart, let existing = runFrame,
+               let sample = factory.sample(for: existing, width: width, height: height, start: start, duration: runEnd - start) {
+                emit(ASSSamples.Delivered(sample: sample, start: start, end: runEnd))
+            }
+            if !kept.isEmpty {
+                cache = (generation, kept)
+            }
+        }
     }
 
     private let workers: [Worker]
@@ -247,7 +390,47 @@ final class ASSRenderEngine: @unchecked Sendable {
     /// `width` × `height` pixels, `images[i]` from `frames[i]` and the last one until `end`.
     /// Hands them, with the generation they were rendered under, to `completion` on the main queue.
     func renderSamples(_ frames: [Int64], end: Int64, width: Int, height: Int, completion: @escaping @Sendable @MainActor (Int, ASSSamples.Batch) -> Void) {
+        let collected = Mutex<[CMSampleBuffer]>([])
+        streamSamples(
+            frames, end: end, width: width, height: height,
+            onSample: { _, delivered in
+                collected.withLock { $0.append(delivered.sample) }
+            },
+            completion: { generation in
+                let batch = ASSSamples.Batch(samples: collected.withLock { $0 })
+                completion(generation, batch)
+            }
+        )
+    }
+
+    /// Renders `frames` (playlist ticks) and streams each run's sample buffer to `onSample` on
+    /// the main queue as soon as the run closes, then calls `completion` on the main queue.
+    /// `shouldStop` is checked between frames so seeks or invalidations don't finish stale work.
+    func streamSamples(
+        _ frames: [Int64], end: Int64, width: Int, height: Int,
+        shouldStop: @escaping @Sendable (Int) -> Bool = { _ in false },
+        onSample: @escaping @Sendable @MainActor (Int, ASSSamples.Delivered) -> Void,
+        completion: @escaping @Sendable @MainActor (Int) -> Void
+    ) {
         let generation = generation
+        if workers.count == 1 {
+            let worker = workers[0]
+            worker.queue.async {
+                worker.streamPieces(
+                    frames, end: end, width: width, height: height, generation: generation,
+                    shouldStop: { shouldStop(generation) },
+                    emit: { delivered in
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated { onSample(generation, delivered) }
+                        }
+                    }
+                )
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { completion(generation) }
+                }
+            }
+            return
+        }
         let chunks = ASSSamples.chunks(of: frames, count: workers.count)
         let results = Mutex([[ASSSamples.Piece]](repeating: [], count: chunks.count))
         let group = DispatchGroup()
@@ -257,27 +440,44 @@ final class ASSRenderEngine: @unchecked Sendable {
             let chunkEnd = index + 1 < chunks.count ? chunks[index + 1][0] : end
             group.enter()
             worker.queue.async {
+                guard !shouldStop(generation) else {
+                    group.leave()
+                    return
+                }
                 let pieces = worker.pieces(chunk, end: chunkEnd, width: width, height: height, generation: generation)
                 results.withLock { $0[index] = pieces }
                 group.leave()
             }
         }
         group.notify(queue: assembly) {
-            let samples = ASSSamples.merged(results.withLock { $0 }).compactMap { piece -> CMSampleBuffer? in
-                guard let sample = piece.sample else { return nil }
-                guard piece.retimed else { return sample }
-                var timing = CMSampleTimingInfo(
-                    duration: CMTime(value: piece.duration, timescale: 10_000_000),
-                    presentationTimeStamp: CMTime(value: piece.start, timescale: 10_000_000),
-                    decodeTimeStamp: .invalid
-                )
-                var retimed: CMSampleBuffer?
-                CMSampleBufferCreateCopyWithNewTiming(allocator: nil, sampleBuffer: sample, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &retimed)
-                return retimed
-            }
-            let batch = ASSSamples.Batch(samples: samples)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { completion(generation, batch) }
+            if !shouldStop(generation) {
+                let delivered = ASSSamples.merged(results.withLock { $0 }).compactMap { piece -> ASSSamples.Delivered? in
+                    guard let sample = piece.sample else { return nil }
+                    let finalSample: CMSampleBuffer?
+                    if piece.retimed {
+                        var timing = CMSampleTimingInfo(
+                            duration: CMTime(value: piece.duration, timescale: 10_000_000),
+                            presentationTimeStamp: CMTime(value: piece.start, timescale: 10_000_000),
+                            decodeTimeStamp: .invalid
+                        )
+                        var retimed: CMSampleBuffer?
+                        CMSampleBufferCreateCopyWithNewTiming(allocator: nil, sampleBuffer: sample, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &retimed)
+                        finalSample = retimed
+                    } else {
+                        finalSample = sample
+                    }
+                    return finalSample.map { ASSSamples.Delivered(sample: $0, start: piece.start, end: piece.start + piece.duration) }
+                }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        for item in delivered { onSample(generation, item) }
+                        completion(generation)
+                    }
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { completion(generation) }
+                }
             }
         }
     }
@@ -308,9 +508,16 @@ final class ASSSubtitleRenderer {
     static let lookback = 3
     /// How far ahead of the playhead samples are enqueued, in ticks. Each animated frame is a
     /// buffer the size of the screen, so this stays short.
-    private static let leadTicks: Int64 = 5_000_000
-    /// More samples are rendered once less than this much is left of the enqueued ones.
-    private static let refillTicks: Int64 = 3_000_000
+    private static let leadTicks: Int64 = 6_000_000
+    /// More samples are rendered once less than this much is left of the enqueued ones, leaving
+    /// a comfortable cushion ahead of the display layer's refresh pipeline.
+    private static let refillTicks: Int64 = 4_500_000
+    /// A sample reaching the display layer less than this ahead of its presentation time is at
+    /// risk of missing its refresh (matching `RenderedVideoFeeder.thinLeadTicks`).
+    private static let thinLeadTicks: Int64 = 1_000_000
+    /// Small backward steps from timebase/audio clock adjustments are not seeks; only a move
+    /// further back than this (10 ms, shorter than a 60 fps frame) discards enqueued samples.
+    private static let backwardJitterTicks: Int64 = 100_000
 
     private let session: EnhancedPlaybackSession
     private let logger: Logger
@@ -331,6 +538,10 @@ final class ASSSubtitleRenderer {
     private var timebaseTask: Task<Void, Never>?
     private var loads: [Int: Task<Void, Never>] = [:]
     private var segments: [Int: ASSSegment] = [:]
+    /// The ReadOrder of every event given to the engine. Each segment read brings back the
+    /// events still on screen from the one before; libass drops those repeats, and they change
+    /// nothing in the samples.
+    private var knownEvents: Set<Int> = []
     /// The enqueued samples run from `start` to `end` (playlist ticks), rendered under `generation`.
     private var enqueued: (start: Int64, end: Int64, generation: Int)?
     /// The stretch being rendered, in playlist ticks.
@@ -345,6 +556,10 @@ final class ASSSubtitleRenderer {
     private var lastPlanned: Int64?
     private var rendering = false
     private var needsPlan = false
+    /// Set for a replacing render until its first streamed sample flushes the stale queue.
+    private var pendingFlush = false
+    /// Mirrored for the render worker so seeks or invalidations abort stale renders between frames.
+    private let renderState = Mutex((selection: 0, epoch: 0, currentGeneration: 0))
 
     init(session: EnhancedPlaybackSession, container: UIView) {
         self.session = session
@@ -430,12 +645,15 @@ final class ASSSubtitleRenderer {
         loads.values.forEach { $0.cancel() }
         loads = [:]
         segments = [:]
+        knownEvents = []
         engine = nil
         discardSamples()
         rendering = false
         inFlight = nil
+        pendingFlush = false
         currentGeneration = 0
         needsPlan = false
+        syncRenderState()
         if let timeObserver { player?.removeTimeObserver(timeObserver) }
         timeObserver = nil
         // The sample layer stays: discarding the samples has flushed it, image and all, the way a
@@ -472,10 +690,10 @@ final class ASSSubtitleRenderer {
             logger.info("libass ready for track \(track) with \(fonts.count) attached fonts")
             self.engine = engine
             if self.overlay.timebase !== timebase { self.overlay.attach(timebase: timebase) }
-            for segment in self.segments.values { engine.add(segment.events) }
+            for segment in self.segments.values { self.add(segment.events) }
             self.updateLayout()
             // Only to keep samples enqueued ahead of the playhead; which one shows is the layer's.
-            self.timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 8), queue: .main) { [weak self] _ in
+            self.timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 24), queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.plan() }
             }
             self.plan()
@@ -503,7 +721,13 @@ final class ASSSubtitleRenderer {
         overlay.layout = layout
         engine.set(layout: layout)
         currentGeneration = engine.generation
+        syncRenderState()
         plan()
+    }
+
+    private func syncRenderState() {
+        let state = (selection: selection, epoch: epoch, currentGeneration: currentGeneration)
+        renderState.withLock { $0 = state }
     }
 
     /// Throws the enqueued samples away, and the image on screen with them.
@@ -511,6 +735,8 @@ final class ASSSubtitleRenderer {
         epoch += 1
         enqueued = nil
         lastPlanned = nil
+        pendingFlush = false
+        syncRenderState()
         overlay.flush()
     }
 
@@ -520,7 +746,8 @@ final class ASSSubtitleRenderer {
     private func timeJumped() {
         guard let item, let enqueued else { return plan() }
         let now = Self.ticks(item.currentTime())
-        if now < (lastPlanned ?? enqueued.start) || now >= enqueued.end { discardSamples() }
+        let floor = lastPlanned ?? enqueued.start
+        if now + Self.backwardJitterTicks < floor || now >= enqueued.end { discardSamples() }
         plan()
     }
 
@@ -529,14 +756,16 @@ final class ASSSubtitleRenderer {
     /// replaced from the frame on screen.
     private func plan() {
         guard let engine, let track, let item, player?.currentItem === item, let layout = overlay.layout else { return }
+        if overlay.needsRecovery { discardSamples() }
         let time = item.currentTime()
         guard time.isNumeric else { return }
         let now = Self.ticks(time)
         // Only a seek moves the playhead back, and the layer has dropped the samples it showed,
         // so nothing before the playhead is enqueued anymore. The periodic observer can plan at
         // the new time before the time-jump notification comes, so this can't be left to that.
-        if let lastPlanned, now < lastPlanned { discardSamples() }
-        lastPlanned = now
+        // Ignore tiny sub-frame clock adjustments so they don't flash the subtitle off screen.
+        if let lastPlanned, now + Self.backwardJitterTicks < lastPlanned { discardSamples() }
+        lastPlanned = max(lastPlanned ?? now, now)
         loadAround(track: track, segment: session.subtitleSegment(atTicks: now))
         let target = now + Self.leadTicks
         var from = now
@@ -562,49 +791,88 @@ final class ASSSubtitleRenderer {
         }
         rendering = true
         inFlight = frames[0]..<frames[frames.count - 1]
+        pendingFlush = replacing
         let selection = selection
         let epoch = epoch
         let end = frames[frames.count - 1]
         let started = ContinuousClock.now
-        engine.renderSamples(Array(frames.dropLast()), end: end, width: layout.frameWidth, height: layout.frameHeight) { [weak self] rendered, batch in
-            guard let self, self.selection == selection else { return }
-            self.rendering = false
-            self.inFlight = nil
-            let took = ContinuousClock.now - started
-            let span = Duration.nanoseconds((end - frames[0]) * 100)
-            if took > span {
-                self.throttle.log(self.logger, .warning, key: "slow") { "ASS: rendering \(span) of subtitles took \(took), slower than playback" }
+        engine.streamSamples(
+            Array(frames.dropLast()), end: end, width: layout.frameWidth, height: layout.frameHeight,
+            shouldStop: { [renderState] rendered in
+                renderState.withLock { $0.selection != selection || $0.epoch != epoch || rendered < $0.currentGeneration }
+            },
+            onSample: { [weak self] rendered, delivered in
+                guard let self, self.selection == selection, self.isCurrent(rendered), self.epoch == epoch else { return }
+                let firstReplacing = self.pendingFlush
+                if firstReplacing {
+                    // Stale samples go, but the image on screen stays until the new ones take over.
+                    self.overlay.flush(keepingImage: true)
+                    self.pendingFlush = false
+                }
+                if !replacing, let item = self.item {
+                    let clock = item.currentTime()
+                    if clock.isNumeric {
+                        let lead = delivered.start - Self.ticks(clock)
+                        if lead < Self.thinLeadTicks {
+                            let due = lead >= 0 ? "\(lead / 10_000) ms before it was due" : "\(-lead / 10_000) ms after it was due"
+                            self.throttle.log(self.logger, .warning, key: "thin") {
+                                "ASS: subtitle sample at \(String(format: "%.3f", Double(delivered.start) / 1e7)) s reached the layer \(due)"
+                            }
+                        }
+                    }
+                }
+                self.overlay.enqueue([delivered.sample])
+                let start = firstReplacing ? delivered.start : (self.enqueued?.start ?? delivered.start)
+                self.enqueued = (start, delivered.end, rendered)
+                self.inFlight = delivered.end < end ? delivered.end..<end : nil
+            },
+            completion: { [weak self] rendered in
+                guard let self, self.selection == selection else { return }
+                self.rendering = false
+                self.inFlight = nil
+                self.pendingFlush = false
+                let took = ContinuousClock.now - started
+                let span = Duration.nanoseconds((end - frames[0]) * 100)
+                if took > span {
+                    self.throttle.log(self.logger, .warning, key: "slow") { "ASS: rendering \(span) of subtitles took \(took), slower than playback" }
+                }
+                let needsMore: Bool = {
+                    guard let enqueued = self.enqueued, let time = self.item?.currentTime(), time.isNumeric else { return false }
+                    return enqueued.end - Self.ticks(time) <= Self.refillTicks
+                }()
+                if self.needsPlan || !self.isCurrent(rendered) || needsMore {
+                    self.needsPlan = false
+                    self.plan()
+                }
             }
-            // A seek since the render began threw away what these samples follow on from.
-            if self.isCurrent(rendered), self.epoch == epoch {
-                // Stale samples go, but the image on screen stays until the new ones take over.
-                if replacing { self.overlay.flush(keepingImage: true) }
-                self.overlay.enqueue(batch.samples)
-                let start = replacing ? frames[0] : (self.enqueued?.start ?? frames[0])
-                self.enqueued = (start, end, rendered)
-            }
-            if self.needsPlan || !self.isCurrent(rendered) {
-                self.needsPlan = false
-                self.plan()
-            }
-        }
+        )
     }
 
     private func isCurrent(_ generation: Int) -> Bool {
         generation >= currentGeneration
     }
 
-    /// Adds events to the engine. Only events that show somewhere in the enqueued or
-    /// rendering stretch make those samples out of date.
+    /// Adds events to the engine. Only events that show somewhere in the still-unplayed
+    /// enqueued or rendering stretch make those samples out of date.
     private func add(_ events: [ASSEvent]) {
-        guard let engine, !events.isEmpty else { return }
-        let stretches = [enqueued.map { $0.start..<$0.end }, inFlight].compactMap { $0 }
+        guard let engine else { return }
+        // Treated as new when the ReadOrder can't be read, as libass would.
+        let events = events.filter { event in event.readOrder.map { knownEvents.insert($0).inserted } ?? true }
+        guard !events.isEmpty else { return }
+        let activeEnqueued: Range<Int64>? = enqueued.flatMap { range in
+            let floor = max(range.start, lastPlanned ?? range.start)
+            return floor < range.end ? floor..<range.end : nil
+        }
+        let stretches = [activeEnqueued, inFlight].compactMap { $0 }
         engine.add(events)
         let touches = events.contains { event in
             let shown = event.startMilliseconds * 10_000..<(event.startMilliseconds + event.durationMilliseconds) * 10_000
             return stretches.contains { $0.overlaps(shown) }
         }
-        if touches { currentGeneration = engine.generation }
+        if touches {
+            currentGeneration = engine.generation
+            syncRenderState()
+        }
     }
 
     private func discardAndPlan() {
@@ -688,6 +956,10 @@ private final class ASSOverlayView: UIView {
     var onLayout: (() -> Void)?
     /// The timebase the layer runs on, nil without a layer.
     var timebase: CMTimebase? { displayLayer?.controlTimebase }
+    /// Whether the layer failed or lost its decoder state and must be flushed and re-fed.
+    var needsRecovery: Bool {
+        displayLayer.map { $0.status == .failed || $0.sampleBufferRenderer.requiresFlushToResumeDecoding } ?? false
+    }
 
     /// A new layer on `timebase`, or none.
     func attach(timebase: CMTimebase?) {

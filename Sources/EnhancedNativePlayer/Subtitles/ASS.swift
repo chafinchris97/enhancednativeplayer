@@ -13,6 +13,13 @@ struct ASSEvent: Sendable, Equatable {
     var durationMilliseconds: Int64
     /// `ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
     var data: [UInt8]
+
+    /// The event's place in the script, the first field of `data`; nil when it isn't a number.
+    var readOrder: Int? {
+        let field = data.prefix { $0 != UInt8(ascii: ",") }
+        guard !field.isEmpty, field.count < 19, field.allSatisfy({ (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }) else { return nil }
+        return field.reduce(0) { $0 * 10 + Int($1 - UInt8(ascii: "0")) }
+    }
 }
 
 /// A font attached to the file, which ASS styles usually name.
@@ -240,7 +247,8 @@ final class LibassRenderer: @unchecked Sendable {
         var bounds = CGRect.null
         var node = first
         while let image = node {
-            if image.pointee.w > 0, image.pointee.h > 0 {
+            let opacity = 255 - Int(image.pointee.color & 0xFF)
+            if image.pointee.w > 0, image.pointee.h > 0, opacity > 0 {
                 bounds = bounds.union(CGRect(x: Int(image.pointee.dst_x), y: Int(image.pointee.dst_y), width: Int(image.pointee.w), height: Int(image.pointee.h)))
             }
             node = image.pointee.next
@@ -265,7 +273,8 @@ final class LibassRenderer: @unchecked Sendable {
             guard opacity > 0 else { continue }
             let stride = Int(image.pointee.stride)
             // libass keeps the bitmap until the next render, and it is only drawn here, so no copy.
-            guard let provider = CGDataProvider(dataInfo: nil, data: bitmap, size: stride * h, releaseData: { _, _, _ in }),
+            // Per ass.h, the last row is only guaranteed to be `w` bytes wide, not padded to `stride`.
+            guard let provider = CGDataProvider(dataInfo: nil, data: bitmap, size: stride * (h - 1) + w, releaseData: { _, _, _ in }),
                   let mask = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: stride, space: Self.grayColorSpace, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue), provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
             else { continue }
             // Bitmap contexts put y = 0 at the bottom; libass puts it at the top.
