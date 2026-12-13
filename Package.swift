@@ -7,7 +7,7 @@ import PackageDescription
 // Frameworks/, and when they are there the package uses them. Otherwise they come from the
 // package release below, which scripts/release.sh uploads and writes in here.
 // BINARIES_RELEASE_BEGIN
-let binariesRelease = "https://github.com/chafinchris97/enhancednativeplayer/releases/download/0.2.0"
+let binariesRelease = "https://github.com/chafinchris97/enhancednativeplayer/releases/download/0.3.0"
 let binaryChecksums = [
     "EPLibavutil": "80f2f7b4fd3a3da6501a4ed16a9568487e328dbf2ad098eca26fe751bcf48879",
     "EPLibswresample": "64c905839d43e0f92f9f48080ec3a4060c7d1e6d27120a3411b741e6684b9f68",
