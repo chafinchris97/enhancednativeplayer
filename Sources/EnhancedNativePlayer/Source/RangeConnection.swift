@@ -172,7 +172,9 @@ final class RangeConnection: @unchecked Sendable {
         }
         reused = false
         guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else { return fail(Failure.unsupportedURL) }
-        let parameters = secure ? NWParameters(tls: NWProtocolTLS.Options(), tcp: NWProtocolTCP.Options()) : NWParameters.tcp
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let parameters = secure ? NWParameters(tls: NWProtocolTLS.Options(), tcp: tcp) : NWParameters(tls: nil, tcp: tcp)
         let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: parameters)
         self.connection = connection
         connection.stateUpdateHandler = { [weak self, weak connection] state in

@@ -10,6 +10,8 @@ struct VideoProducer: SegmentProducer {
     var rewriter: SDRBitstreamRewriter?
     /// Takes the PGS display sets in the stretch a run reads.
     var pgs: PGSFrameStore?
+    /// Takes the Matroska text subtitle cues in the stretch a run reads.
+    var textSubtitles: CollectedTextCues?
 
     func produce(_ run: RemuxRun) throws {
         let media = context.media
@@ -20,7 +22,11 @@ struct VideoProducer: SegmentProducer {
         let demuxer = try Demuxer(file: context.file, token: run.token, findStreamInfo: false, role: .playback)
         let input = demuxer.stream(video.streamIndex)
         var collector = pgs.flatMap { PGSCollector(store: $0, context: context) }
-        demuxer.discardAll(except: (collector?.streamIndices ?? []).union([video.streamIndex]))
+        var textCollector = textSubtitles.flatMap { TextSubtitleCollector(store: $0, context: context) }
+        var keep: Set<Int32> = [video.streamIndex]
+        if let collector { keep.formUnion(collector.streamIndices) }
+        if let textCollector { keep.formUnion(textCollector.streamIndices) }
+        demuxer.discardAll(except: keep)
 
         let start = run.startSegment
         let target = plan.segments[start].start
@@ -58,9 +64,11 @@ struct VideoProducer: SegmentProducer {
         while try demuxer.read(into: packet) {
             guard packet.streamIndex == video.streamIndex else {
                 collector?.subtitle(packet)
+                textCollector?.subtitle(packet)
                 continue
             }
             collector?.video(packet, timeBase: video.timeBase, fromStart: start == 0)
+            textCollector?.video(packet, timeBase: video.timeBase, fromStart: start == 0)
             let ts = usesDTS ? packet.dts : packet.pts
             if !started {
                 guard ts != FF.noPTS, packet.isKeyframe, ts >= target else { continue }
@@ -81,6 +89,7 @@ struct VideoProducer: SegmentProducer {
             }
         }
         collector?.finish()
+        textCollector?.finish()
         if let assigner {
             for (assigned, segment) in assigner.drain() {
                 try emit(assigned, segment: segment)

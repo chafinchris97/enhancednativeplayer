@@ -34,6 +34,8 @@ final class RemuxContext: Sendable {
     /// Whether there is a `master_sdr.m3u8`: HDR video that is relabeled, or HDR video the
     /// player draws, whose SDR master carries the SDR placeholder.
     let hasSDRMaster: Bool
+    /// Source block index for each planned segment's first keyframe, nil when unknown.
+    private let segmentStartBlocks: [Int?]
 
     init(file: RemoteFile, media: MediaInfo, plan: SegmentPlan, token: CancellationToken) {
         self.file = file
@@ -45,6 +47,21 @@ final class RemuxContext: Sendable {
         self.sdrRewriter = media.video.isHDR && media.video.rendered == nil ? SDRBitstreamRewriter(codec: media.video.codec, extradata: media.video.extradata) : nil
         self.hasSDRMaster = media.video.isHDR && (media.video.rendered != nil || sdrRewriter != nil)
         self.timeline = Timeline(videoTimeBase: media.keyframes.timeBase, originPresentation: plan.origin + presentationShift(media))
+        var positions: [Int64: Int64] = [:]
+        positions.reserveCapacity(media.keyframes.timestamps.count)
+        for (ts, pos) in zip(media.keyframes.timestamps, media.keyframes.positions) where pos >= 0 {
+            positions[ts] = pos
+        }
+        let blockSize = Int64(file.blockSize)
+        self.segmentStartBlocks = plan.segments.map { segment in
+            positions[segment.start].map { Int($0 / blockSize) }
+        }
+    }
+
+    /// Source block holding the start of `segment`, nil if the container index gave no byte offset.
+    func startBlock(ofSegment segment: Int) -> Int? {
+        guard segmentStartBlocks.indices.contains(segment) else { return nil }
+        return segmentStartBlocks[segment]
     }
 
     /// Where the playlist timeline starts in the file's timeline, in 100 ns ticks. A time in

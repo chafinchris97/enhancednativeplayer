@@ -154,6 +154,15 @@ struct EndToEndTests {
         let item = AVPlayerItem(url: session.masterPlaylistURL)
         let player = AVPlayer(playerItem: item)
         player.isMuted = true
+        let group = try await item.asset.loadMediaSelectionGroup(for: .audible)
+        print("audible options:", group?.options.map(\.displayName) ?? [])
+        if let group, let first = group.options.first {
+            item.select(first, in: group)
+        }
+        if let legible = try await item.asset.loadMediaSelectionGroup(for: .legible),
+           let firstSub = legible.options.first {
+            item.select(firstSub, in: legible)
+        }
         player.play()
 
         try await waitUntil(timeout: 20) { player.currentTime().seconds > 3 || item.status == .failed }
@@ -166,13 +175,12 @@ struct EndToEndTests {
         }
         print("played to", player.currentTime().seconds)
 
-        let group = try await item.asset.loadMediaSelectionGroup(for: .audible)
-        print("audible options:", group?.options.map(\.displayName) ?? [])
-
         let target = session.duration * 0.6
+        let seekStarted = Date()
         await player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        let seekMs = Int(Date().timeIntervalSince(seekStarted) * 1000)
         try await waitUntil(timeout: 20) { player.currentTime().seconds > target + 2 }
-        print("after seek to", target, "playing at", player.currentTime().seconds)
+        print("after seek to", target, "in \(seekMs) ms, playing at", player.currentTime().seconds)
 
         if let group, group.options.count > 1 {
             item.select(group.options[1], in: group)
@@ -241,8 +249,10 @@ struct EndToEndTests {
                 for (i, line) in lines.enumerated() where line.contains(" --> ") {
                     let cueStart = Self.seconds(line.components(separatedBy: " --> ")[0])
                     #expect(cueStart >= Double(index * 10) && cueStart < Double(index * 10 + 10), "\(name): cue at \(cueStart)")
-                    if target == nil, index >= names.count / 2 {
-                        target = (track, cueStart, lines[i + 1])
+                    let textLine = i + 1 < lines.count ? lines[i + 1] : ""
+                    let visible = textLine.replacingOccurrences(of: "<[^>]*>", with: "", options: .regularExpression)
+                    if target == nil, !visible.isEmpty, index >= names.count / 2 {
+                        target = (track, cueStart, textLine)
                         print("\(name) ready in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
                     }
                 }
@@ -658,9 +668,11 @@ struct CleanupTests {
         let during = try FileManager.default.subpathsOfDirectory(atPath: cache.path)
         let videoFiles = Set(during.filter { $0.hasSuffix(".mp4") && $0.contains("video_") }.map { ($0 as NSString).lastPathComponent })
         let audioFiles = Set(during.filter { $0.hasSuffix(".mp4") && $0.contains("audio_") }.map { ($0 as NSString).lastPathComponent })
-        // video_3 was sent and deleted; the run filled 4, 5, 6 and paused before 7.
-        #expect(videoFiles == ["video_4.mp4", "video_5.mp4", "video_6.mp4"])
-        #expect(audioFiles == ["audio_0_4.mp4", "audio_0_5.mp4", "audio_0_6.mp4"])
+        // video_3 was sent and deleted; the run filled 4..(3 + segmentsAhead) and paused before the next.
+        let expectedVideo = Set((4...(3 + configuration.segmentsAhead)).map { "video_\($0).mp4" })
+        let expectedAudio = Set((4...(3 + configuration.segmentsAhead)).map { "audio_0_\($0).mp4" })
+        #expect(videoFiles == expectedVideo)
+        #expect(audioFiles == expectedAudio)
         #expect(during.contains { $0.hasSuffix(".block") }, "source blocks are cached while playing")
         await session.stop()
         try await Task.sleep(for: .milliseconds(500))

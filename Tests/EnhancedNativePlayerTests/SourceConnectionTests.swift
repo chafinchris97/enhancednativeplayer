@@ -167,6 +167,73 @@ struct SourceConnectionTests {
         #expect(server.requests == before + 1)
     }
 
+    @Test func lookupBlocksStayPinnedAcrossCacheEviction() async throws {
+        let server = try await KeepAliveServer(file: file)
+        defer { server.stop() }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ENP-pin-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // Tiny 4-block disk cache so playback quickly overflows it.
+        let remote = try await RemoteFile.open(url: server.url, headers: [:], directory: directory, blockSize: blockSize, diskBudget: Int64(blockSize * 4), logger: Logger(label: "test"))
+        defer { remote.close() }
+        let lookup = remote.makeReader(role: .lookup)
+        defer { remote.closeReader(lookup) }
+        // Read header (block 0) and trailer/Cues (block 255) as lookup.
+        let header = try remote.block(0, for: lookup, token: CancellationToken())
+        let cues = try remote.block(255, for: lookup, token: CancellationToken())
+        #expect(header == file[0..<blockSize])
+        #expect(cues == file[255 * blockSize..<256 * blockSize])
+
+        // Stream 40 blocks of playback, overflowing both memory (32) and disk (4) caches.
+        let playback = remote.makeReader(role: .playback)
+        defer { remote.closeReader(playback) }
+        for index in 50..<90 {
+            _ = try remote.block(index, for: playback, token: CancellationToken())
+        }
+        // Re-reading header and Cues must not hit the network.
+        let requestsBefore = server.requests
+        #expect(try remote.block(0, for: playback, token: CancellationToken()) == header)
+        #expect(try remote.block(255, for: playback, token: CancellationToken()) == cues)
+        #expect(server.requests == requestsBefore)
+    }
+
+    @Test func playbackSeekedSpeculativelyFetchesStartBlock() async throws {
+        let server = try await KeepAliveServer(file: file)
+        defer { server.stop() }
+        let remote = try await openFile(server)
+        defer { remote.close() }
+        let reader = remote.makeReader(role: .playback)
+        defer { remote.closeReader(reader) }
+        _ = try remote.block(0, for: reader, token: CancellationToken())
+        let before = server.requests
+        // Speculatively start fetching block 180 on seek.
+        remote.playbackSeeked(toSegment: 50, startBlock: 180)
+        // Duplicate notification from the audio pipeline for the same seek opens no second request.
+        remote.playbackSeeked(toSegment: 50, startBlock: 180)
+        let data = try remote.block(180, for: reader, token: CancellationToken())
+        #expect(data == file[180 * blockSize..<181 * blockSize])
+        #expect(server.requests == before + 1)
+    }
+
+    @Test func nonSequentialHeaderReadDoesNotOpenSpeculativeConnection() async throws {
+        let server = try await KeepAliveServer(file: file)
+        defer { server.stop() }
+        let remote = try await openFile(server)
+        defer { remote.close() }
+        let playback = remote.makeReader(role: .playback)
+        defer { remote.closeReader(playback) }
+        // Cache block 0, then close start via a seek far away.
+        _ = try remote.block(0, for: playback, token: CancellationToken())
+        remote.playbackSeeked(toSegment: 50, startBlock: 200)
+        _ = try remote.block(200, for: playback, token: CancellationToken())
+        let before = server.requests
+        // A fresh reader (like a newly opened Demuxer) reading cached block 0 must not prefetch block 1.
+        let fresh = remote.makeReader(role: .playback)
+        defer { remote.closeReader(fresh) }
+        _ = try remote.block(0, for: fresh, token: CancellationToken())
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(server.requests == before)
+    }
+
     // MARK: - Helpers
 
     private let blockSize = 64 << 10

@@ -54,6 +54,19 @@ actor SubtitleSegmentCache<Value: Sendable> {
         loaded[Key(track: track, segment: segment)]
     }
 
+    /// Records `value` for every segment in `segments` that is not already loaded.
+    /// Used for sparse MP4 subtitle tracks when a read discovers the next cue is far ahead
+    /// (or at end of file), so intervening empty segments answer immediately without opening
+    /// another demuxer.
+    func markLoaded(track: Int, segments: ClosedRange<Int>, value: Value) {
+        for segment in segments {
+            let key = Key(track: track, segment: segment)
+            if loaded[key] == nil {
+                loaded[key] = value
+            }
+        }
+    }
+
     /// Forgets all but `segments` of `track`.
     func retain(track: Int, segments: ClosedRange<Int>) {
         loaded = loaded.filter { $0.key.track == track && segments.contains($0.key.segment) }
@@ -71,7 +84,11 @@ enum SubtitlePacketReader {
     /// Calls `body` with each of the segment's packets and its position in the playlist timeline.
     /// Where the read walks the video too (Matroska), `videoFrame` gets the position of each
     /// video frame that starts in the segment, in demux order.
-    static func forEachPacket(context: RemuxContext, track: SubtitleTrack, segment: Int, token: CancellationToken? = nil, videoFrame: ((Int64) -> Void)? = nil, body: (Packet, Int64) throws -> Void) throws {
+    ///
+    /// Returns the playlist-timeline position of the first subtitle packet past `end + marginTicks`
+    /// when reading an indexed track (MP4), or `nil` when EOF was reached (or for Matroska).
+    @discardableResult
+    static func forEachPacket(context: RemuxContext, track: SubtitleTrack, segment: Int, token: CancellationToken? = nil, videoFrame: ((Int64) -> Void)? = nil, body: (Packet, Int64) throws -> Void) throws -> Int64? {
         let grid = context.subtitleGrid
         let start = grid.startTicks(of: segment)
         let end = grid.endTicks(of: segment)
@@ -102,11 +119,12 @@ enum SubtitlePacketReader {
             }
             guard packet.streamIndex == track.streamIndex else { continue }
             let position = track.timeBase.rescaleNearest(ts, to: .ticks) - originTicks
-            if position >= stop { break }
+            if position >= stop { return walksFile ? nil : position }
             // Cues from before the first keyframe count toward the first segment.
             guard position < end, position >= start || segment == 0 else { continue }
             try body(packet, position)
         }
+        return nil
     }
 }
 
@@ -146,21 +164,46 @@ enum SubtitleCueReader {
     /// For a packet with no duration.
     private static let fallbackDurationTicks: Int64 = 30_000_000
 
+    static func cue(from packet: Packet, track: SubtitleTrack, format: SubtitleTextFormat, position: Int64) -> SubtitleCue? {
+        guard let text = WebVTT.cueText(payload: packet.subtitlePayload, format: format) else { return nil }
+        let duration = packet.duration > 0 ? track.timeBase.rescaleNearest(packet.duration, to: .ticks) : fallbackDurationTicks
+        let cueEnd = position + duration
+        guard cueEnd > 0 else { return nil }
+        return SubtitleCue(
+            startTicks: max(0, position),
+            endTicks: cueEnd,
+            text: text,
+            settings: format == .webVTT ? settings(of: packet) : nil
+        )
+    }
+
     static func read(context: RemuxContext, track: SubtitleTrack, format: SubtitleTextFormat, segment: Int, token: CancellationToken? = nil) throws -> [SubtitleCue] {
+        try readDetailed(context: context, track: track, format: format, segment: segment, token: token).cues
+    }
+
+    /// Reads `segment`'s cues and, for indexed containers (MP4), the last segment index known
+    /// to be empty past `segment` (up to EOF or just before the next packet).
+    static func readDetailed(context: RemuxContext, track: SubtitleTrack, format: SubtitleTextFormat, segment: Int, token: CancellationToken? = nil) throws -> (cues: [SubtitleCue], emptyAfter: ClosedRange<Int>?) {
         var cues: [SubtitleCue] = []
-        try SubtitlePacketReader.forEachPacket(context: context, track: track, segment: segment, token: token) { packet, position in
-            guard let text = WebVTT.cueText(payload: packet.subtitlePayload, format: format) else { return }
-            let duration = packet.duration > 0 ? track.timeBase.rescaleNearest(packet.duration, to: .ticks) : fallbackDurationTicks
-            let cueEnd = position + duration
-            guard cueEnd > 0 else { return }
-            cues.append(SubtitleCue(
-                startTicks: max(0, position),
-                endTicks: cueEnd,
-                text: text,
-                settings: format == .webVTT ? settings(of: packet) : nil
-            ))
+        let nextTicks = try SubtitlePacketReader.forEachPacket(context: context, track: track, segment: segment, token: token) { packet, position in
+            if let cue = cue(from: packet, track: track, format: format, position: position) {
+                cues.append(cue)
+            }
         }
-        return cues.sorted { $0.startTicks < $1.startTicks }
+        let sorted = cues.sorted { $0.startTicks < $1.startTicks }
+        guard context.media.keyframes.usesDecodeTimestamps else { return (sorted, nil) }
+        let grid = context.subtitleGrid
+        let lastEmpty: Int
+        if let nextTicks {
+            // Every segment strictly before the one holding `nextTicks` has no packets.
+            let nextSegment = max(0, Int((nextTicks - SubtitlePacketReader.marginTicks) / SubtitleGrid.segmentTicks))
+            lastEmpty = min(grid.count - 1, nextSegment - 1)
+        } else {
+            // Reached end of file with no further subtitle packets.
+            lastEmpty = grid.count - 1
+        }
+        let emptyAfter = lastEmpty > segment ? (segment + 1)...lastEmpty : nil
+        return (sorted, emptyAfter)
     }
 
     private static func settings(of packet: Packet) -> String? {
@@ -359,6 +402,114 @@ struct PGSCollector {
         }
         parsers[segment] = nil
         store.collect(segment: segment, sets: sets)
+        next = segment + 1
+    }
+}
+
+/// Holds complete 10 s cue lists for embedded Matroska text subtitle tracks collected by the
+/// video remux as it passes them, so WebVTT requests for those segments need no extra read.
+final class CollectedTextCues: Sendable {
+    private struct Key: Hashable {
+        let track: Int
+        let segment: Int
+    }
+
+    private let context: RemuxContext
+    private let segments = Mutex<[Key: [SubtitleCue]]>([:])
+
+    init(context: RemuxContext) {
+        self.context = context
+    }
+
+    /// Tracks the video remux collects: embedded Matroska text tracks when video is copied.
+    var collectedTracks: [SubtitleTrack] {
+        guard context.media.video.rendered == nil, !context.media.keyframes.usesDecodeTimestamps else { return [] }
+        return context.media.subtitles.filter { !$0.isExternal && $0.textFormat != nil }
+    }
+
+    /// Stores the complete cue list for `segment` across every collected track.
+    func collect(segment: Int, cues: [Int: [SubtitleCue]]) {
+        segments.withLock { store in
+            for (track, list) in cues {
+                store[Key(track: track, segment: segment)] = list.sorted { $0.startTicks < $1.startTicks }
+            }
+        }
+    }
+
+    /// The cues collected for `segment`, or nil if the video remux hasn't passed all of it yet.
+    func cues(track: Int, segment: Int) -> [SubtitleCue]? {
+        segments.withLock { $0[Key(track: track, segment: segment)] }
+    }
+}
+
+/// Gathers cues of every Matroska text subtitle track in the stretch a video remux run reads.
+/// A segment is handed over once the run has read from `marginTicks` before it to as far past it,
+/// matching what `SubtitleCueReader` would find on its own.
+struct TextSubtitleCollector {
+    private let store: CollectedTextCues
+    private let grid: SubtitleGrid
+    private let tracks: [Int32: (track: SubtitleTrack, format: SubtitleTextFormat)]
+    private let originTicks: Int64
+    private var pending: [Int: [Int: [SubtitleCue]]] = [:]
+    /// The next segment whose full margin-to-margin window this run will cover.
+    private var next: Int?
+
+    /// Nil when there are no Matroska text tracks to collect.
+    init?(store: CollectedTextCues, context: RemuxContext) {
+        let tracks = store.collectedTracks.compactMap { track -> (Int32, (SubtitleTrack, SubtitleTextFormat))? in
+            guard let format = track.textFormat else { return nil }
+            return (track.streamIndex, (track, format))
+        }
+        guard !tracks.isEmpty else { return nil }
+        self.store = store
+        self.tracks = Dictionary(uniqueKeysWithValues: tracks)
+        grid = context.subtitleGrid
+        originTicks = context.originTicks
+    }
+
+    var streamIndices: Set<Int32> { Set(tracks.keys) }
+
+    mutating func subtitle(_ packet: Packet) {
+        guard let (track, format) = tracks[packet.streamIndex] else { return }
+        let ts = packet.pts != FF.noPTS ? packet.pts : packet.dts
+        guard ts != FF.noPTS else { return }
+        let position = track.timeBase.rescaleNearest(ts, to: .ticks) - originTicks
+        let segment = max(0, Int(position / SubtitleGrid.segmentTicks))
+        guard segment < grid.count, segment >= next ?? 0 else { return }
+        guard let cue = SubtitleCueReader.cue(from: packet, track: track, format: format, position: position) else { return }
+        pending[segment, default: [:]][track.index, default: []].append(cue)
+    }
+
+    /// Takes a video packet and hands over complete segments the run has passed.
+    mutating func video(_ packet: Packet, timeBase: Rational, fromStart: Bool) {
+        let ts = packet.pts != FF.noPTS ? packet.pts : packet.dts
+        guard ts != FF.noPTS else { return }
+        let position = timeBase.rescaleNearest(ts, to: .ticks) - originTicks
+        if next == nil {
+            var first = 0
+            if !fromStart {
+                while first < grid.count, grid.startTicks(of: first) - SubtitlePacketReader.marginTicks < position { first += 1 }
+            }
+            next = first
+            pending = pending.filter { $0.key >= first }
+        }
+        while let segment = next, segment < grid.count, grid.endTicks(of: segment) + SubtitlePacketReader.marginTicks <= position {
+            handOver(segment)
+        }
+    }
+
+    /// The run reached the end of the file.
+    mutating func finish() {
+        while let segment = next, segment < grid.count { handOver(segment) }
+    }
+
+    private mutating func handOver(_ segment: Int) {
+        var cues: [Int: [SubtitleCue]] = [:]
+        for (track, _) in tracks.values {
+            cues[track.index] = pending[segment]?[track.index] ?? []
+        }
+        pending[segment] = nil
+        store.collect(segment: segment, cues: cues)
         next = segment + 1
     }
 }

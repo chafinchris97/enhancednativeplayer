@@ -62,8 +62,12 @@ final class RemoteFile: @unchecked Sendable {
     private let directory: URL
     private let logger: Logger
     private let queue: DispatchQueue
+    private let diskQueue = DispatchQueue(label: "ENP.source.disk", qos: .utility)
     private let maxDiskBlocks: Int
-    private let maxMemoryBlocks = 16
+    private let maxMemoryBlocks = 32
+    /// Container header and index blocks (read by `.lookup`) kept pinned in memory so every
+    /// seek opens its demuxer without disk or network I/O.
+    private let maxPinnedBlocks = 16
     /// How far the prefetcher reads past the furthest block playback asked of it.
     private static let prefetchAhead = 64
     private var prefetchAhead: Int { Self.prefetchAhead }
@@ -88,8 +92,12 @@ final class RemoteFile: @unchecked Sendable {
     private static let maxRetryAfter: TimeInterval = 60
 
     private let condition = NSCondition()
+    private var pinned: [Int: Data] = [:]
+    private var pinnedDisk: Set<Int> = []
     private var memory: [Int: Data] = [:]
     private var memoryOrder: [Int] = []
+    /// Blocks written to `memory` whose asynchronous spill to disk is still in flight.
+    private var pendingDisk: [Int: Data] = [:]
     private var disk: [Int: UInt64] = [:]
     private var useClock: UInt64 = 0
     private var failures: [Int: Error] = [:]
@@ -150,6 +158,8 @@ final class RemoteFile: @unchecked Sendable {
         let role: ReadRole
         /// Replaced by a new one when its connection becomes the prefetcher.
         fileprivate var fetch: Fetch
+        /// Last block returned to this reader, used to distinguish sequential reading from jumps.
+        fileprivate var lastBlock = -1
 
         fileprivate init(role: ReadRole, fetch: Fetch) {
             self.role = role
@@ -163,9 +173,10 @@ final class RemoteFile: @unchecked Sendable {
     /// `open` made to learn the length, which reads the start of the file for the probe.
     private var fetches: [Fetch]
     private var nextReader = 0
-    /// How many seeks there have been, and the segment the last one went to.
+    /// How many seeks there have been, and the segment and time of the last one.
     private var seekEpoch = 0
     private var seekSegment: Int?
+    private var lastSeekAt: ContinuousClock.Instant?
 
     private init(url: URL, length: Int64, blockSize: Int, headers: [String: String], directory: URL, diskBudget: Int64, queue: DispatchQueue, logger: Logger) {
         self.url = url
@@ -258,19 +269,26 @@ final class RemoteFile: @unchecked Sendable {
         }
         while true {
             if closed || token.isCancelled { throw EnhancedPlayerError.cancelled }
-            if let data = memory[index] {
-                touchMemory(index)
-                readerReached(index, reader)
+            if let data = pinned[index] ?? memory[index] ?? pendingDisk[index] {
+                if memory[index] != nil { touchMemory(index) }
+                pinIfLookup(index, data: data, role: reader.role)
+                noteReaderProgress(index, reader)
                 logIfSlow(index, since: asked, missed)
                 return data
             }
             if disk[index] != nil {
                 useClock += 1
                 disk[index] = useClock
+                let url = blockURL(index)
                 let reading = ContinuousClock.now
-                if let data = try? Data(contentsOf: blockURL(index)) {
+                condition.unlock()
+                let data = try? Data(contentsOf: url)
+                condition.lock()
+                if closed || token.isCancelled { throw EnhancedPlayerError.cancelled }
+                if let data {
                     insertMemory(data, for: index)
-                    readerReached(index, reader)
+                    pinIfLookup(index, data: data, role: reader.role)
+                    noteReaderProgress(index, reader)
                     logIfSlow(index, since: asked, missed ?? "read from the disk cache in \(Self.ms(ContinuousClock.now - reading))")
                     return data
                 }
@@ -302,6 +320,9 @@ final class RemoteFile: @unchecked Sendable {
                 waitingOn = fetch
             }
             if fetch === reader.fetch { handOverIfReadingOn(reader) }
+            if fetch === prefetch, reader.role == .playback, prefetch.ramps, prefetch.position - prefetch.runStart >= handOver {
+                prefetch.ramps = false
+            }
             resume(fetch)
             replaceIfTrickling(fetch)
             _ = condition.wait(until: Date().addingTimeInterval(0.2))
@@ -331,22 +352,50 @@ final class RemoteFile: @unchecked Sendable {
         closed = true
         fetches.forEach(retire)
         fetches.removeAll()
+        pinned.removeAll()
+        pinnedDisk.removeAll()
         memory.removeAll()
         memoryOrder.removeAll()
+        pendingDisk.removeAll()
         condition.broadcast()
         condition.unlock()
-        try? FileManager.default.removeItem(at: directory)
+        let directory = directory
+        diskQueue.sync {
+            try? FileManager.default.removeItem(at: directory)
+        }
     }
 
-    /// Playback moved to another segment: once a playback reader opens a connection there,
-    /// those reading on where it was are closed. Each would share the link with what the
-    /// player waits for. The video and the audio run both say so for the one seek.
-    func playbackSeeked(toSegment segment: Int) {
+    /// Playback moved to another segment: stale connections reading on where it was are
+    /// closed, and when `startBlock` is known and not cached, the prefetcher opens there
+    /// right away so the network round trip overlaps demuxer setup. Video and audio runs
+    /// both call this for the same seek; duplicate calls within a short window are ignored.
+    func playbackSeeked(toSegment segment: Int, startBlock: Int? = nil) {
         condition.lock()
         defer { condition.unlock() }
-        guard seekSegment != segment else { return }
+        guard !closed else { return }
+        let now = ContinuousClock.now
+        if seekSegment == segment, let last = lastSeekAt, now - last < .seconds(2) {
+            return
+        }
         seekSegment = segment
+        lastSeekAt = now
         seekEpoch += 1
+        if let startBlock, startBlock >= 0, startBlock < blockCount {
+            // Immediately drop old connections that won't serve the new position so they
+            // stop sharing bandwidth with the seek.
+            for fetch in fetches where !fetch.bounded && fetch.epoch < seekEpoch && fetch.connection != nil {
+                if isBringing(fetch, startBlock) { continue }
+                logger.debug("Source connection \(fetch.name) at block \(fetch.position) closed: playback seeked")
+                closeConnection(fetch)
+                fetch.demand = -1
+            }
+            // Start fetching the seek target immediately while the demuxers open and seek.
+            // Ramping keeps rapid scrubbing to a couple of blocks until playback reads on.
+            if !isCached(startBlock), !fetches.contains(where: { isBringing($0, startBlock) }) {
+                prefetch.ramps = true
+                move(prefetch, to: startBlock, demand: startBlock)
+            }
+        }
         // Readers of runs the seek ended are waiting.
         condition.broadcast()
     }
@@ -364,7 +413,26 @@ final class RemoteFile: @unchecked Sendable {
     }
 
     private func isCached(_ index: Int) -> Bool {
-        memory[index] != nil || disk[index] != nil
+        pinned[index] != nil || memory[index] != nil || pendingDisk[index] != nil || disk[index] != nil
+    }
+
+    /// Pins container header and index blocks read by `.lookup` so seeks never re-fetch them.
+    private func pinIfLookup(_ index: Int, data: Data, role: ReadRole) {
+        guard role == .lookup else { return }
+        pinnedDisk.insert(index)
+        if pinned[index] == nil, pinned.count < maxPinnedBlocks {
+            pinned[index] = data
+        }
+    }
+
+    /// Updates sequential-reading tracking and only prefetches ahead for sequential playback
+    /// reads, so opening a demuxer at block 0 or reading Cues never opens a speculative
+    /// connection at block 7.
+    private func noteReaderProgress(_ index: Int, _ reader: Reader) {
+        let sequential = reader.lastBlock >= 0 && index == reader.lastBlock + 1
+        reader.lastBlock = index
+        guard reader.role == .playback, sequential else { return }
+        readerReached(index, reader)
     }
 
     private func ahead(_ fetch: Fetch) -> Int {
@@ -403,6 +471,9 @@ final class RemoteFile: @unchecked Sendable {
         if let bringing = fetches.first(where: { isBringing($0, next) }) {
             bringing.demand = max(bringing.demand, index)
             if bringing === reader.fetch { handOverIfReadingOn(reader) }
+            if bringing === prefetch, prefetch.ramps, prefetch.position - prefetch.runStart >= handOver {
+                prefetch.ramps = false
+            }
             resume(bringing)
         } else if next - index <= readerAhead {
             // About to run out with nothing on the way: its own connection fetches the gap.
@@ -753,10 +824,23 @@ final class RemoteFile: @unchecked Sendable {
         guard !isCached(index) else { return }
         insertMemory(data, for: index)
         guard maxDiskBlocks > 0 else { return }
-        if (try? data.write(to: blockURL(index))) != nil {
-            useClock += 1
-            disk[index] = useClock
-            evictDisk()
+        pendingDisk[index] = data
+        let url = blockURL(index)
+        diskQueue.async { [weak self] in
+            let wrote = (try? data.write(to: url)) != nil
+            guard let self else { return }
+            self.condition.lock()
+            self.pendingDisk[index] = nil
+            var victims: [URL] = []
+            if !self.closed, wrote {
+                self.useClock += 1
+                self.disk[index] = self.useClock
+                victims = self.takeDiskEvictionVictims()
+            }
+            self.condition.unlock()
+            for victim in victims {
+                try? FileManager.default.removeItem(at: victim)
+            }
         }
     }
 
@@ -773,13 +857,19 @@ final class RemoteFile: @unchecked Sendable {
         memoryOrder.append(index)
     }
 
-    private func evictDisk() {
-        guard disk.count > maxDiskBlocks else { return }
-        let victims = disk.sorted { $0.value < $1.value }.prefix(disk.count - maxDiskBlocks)
-        for (index, _) in victims {
+    private func takeDiskEvictionVictims() -> [URL] {
+        guard disk.count > maxDiskBlocks else { return [] }
+        let excess = disk.count - maxDiskBlocks
+        // Prefer evicting non-pinned blocks so container headers and Cues stay cached.
+        let unpinned = disk.filter { !pinnedDisk.contains($0.key) }.sorted { $0.value < $1.value }
+        let chosen = unpinned.prefix(excess)
+        var urls: [URL] = []
+        urls.reserveCapacity(chosen.count)
+        for (index, _) in chosen {
             disk[index] = nil
-            try? FileManager.default.removeItem(at: blockURL(index))
+            urls.append(blockURL(index))
         }
+        return urls
     }
 
     private func blockURL(_ index: Int) -> URL {

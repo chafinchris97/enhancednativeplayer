@@ -474,6 +474,7 @@ final class PlaybackSessionCore: Sendable {
     private let inits = InitSegmentStore()
     private let subtitleCues: SubtitleSegmentCache<[SubtitleCue]>
     let pgsFrames: PGSFrameStore
+    let textSubtitles: CollectedTextCues
     let assEvents: ASSEventStore
     let externalFonts: [ASSFont]
     /// Which tracks the master marks DEFAULT.
@@ -503,6 +504,8 @@ final class PlaybackSessionCore: Sendable {
         self.playlists = playlists
         let pgsFrames = PGSFrameStore(context: context)
         self.pgsFrames = pgsFrames
+        let textSubtitles = CollectedTextCues(context: context)
+        self.textSubtitles = textSubtitles
         assEvents = ASSEventStore(context: context)
         // A seek stops the subtitle reads still running for the position it left. Those
         // from one segment before the new position to a minute after it stay.
@@ -510,7 +513,7 @@ final class PlaybackSessionCore: Sendable {
         self.subtitleCues = subtitleCues
         let grid = context.subtitleGrid
         let onSeek: @Sendable (Int) -> Void = { segment in
-            context.file.playbackSeeked(toSegment: segment)
+            context.file.playbackSeeked(toSegment: segment, startBlock: context.startBlock(ofSegment: segment))
             guard context.plan.segments.indices.contains(segment), grid.count > 0 else { return }
             let current = min(Int(context.plan.segments[segment].runtimeTicks / SubtitleGrid.segmentTicks), grid.count - 1)
             Task { await subtitleCues.cancelLoads(outside: max(0, current - 1)...(current + 6)) }
@@ -524,7 +527,7 @@ final class PlaybackSessionCore: Sendable {
             logger: logger.category(.remux),
             fileName: { segment, _ in "video_\(segment).mp4" },
             producer: { _ -> SegmentProducer in
-                context.media.video.rendered == nil ? VideoProducer(context: context, pgs: pgsFrames) : PlaceholderVideoProducer(context: context)
+                context.media.video.rendered == nil ? VideoProducer(context: context, pgs: pgsFrames, textSubtitles: textSubtitles) : PlaceholderVideoProducer(context: context)
             },
             onSeek: onSeek
         )
@@ -537,7 +540,7 @@ final class PlaybackSessionCore: Sendable {
             logger: logger.category(.remux),
             fileName: { segment, _ in "video_sdr_\(segment).mp4" },
             producer: { _ -> SegmentProducer in
-                context.media.video.rendered == nil ? VideoProducer(context: context, rewriter: context.sdrRewriter, pgs: pgsFrames) : PlaceholderVideoProducer(context: context, sdr: true)
+                context.media.video.rendered == nil ? VideoProducer(context: context, rewriter: context.sdrRewriter, pgs: pgsFrames, textSubtitles: textSubtitles) : PlaceholderVideoProducer(context: context, sdr: true)
             },
             onSeek: onSeek
         )
@@ -556,7 +559,7 @@ final class PlaybackSessionCore: Sendable {
                 case .flac: return FLACTranscodeProducer(context: context, track: audio)
                 }
             },
-            onSeek: { context.file.playbackSeeked(toSegment: $0) }
+            onSeek: { context.file.playbackSeeked(toSegment: $0, startBlock: context.startBlock(ofSegment: $0)) }
         )
     }
 
@@ -650,9 +653,24 @@ final class PlaybackSessionCore: Sendable {
                     return .webVTT(WebVTT.document(shifted))
                 }
                 guard let format = subtitle.textFormat else { return .webVTT(WebVTT.document([])) }
-                let token = CancellationToken(parent: context.token)
-                let cues = try await subtitleCues.value(track: track, segment: index, token: token) {
-                    try SubtitleCueReader.read(context: context, track: subtitle, format: format, segment: index, token: token)
+                let cues: [SubtitleCue]
+                if let collected = textSubtitles.cues(track: track, segment: index) {
+                    cues = collected
+                } else {
+                    let token = CancellationToken(parent: context.token)
+                    let emptyAfter = Mutex<ClosedRange<Int>?>(nil)
+                    cues = try await subtitleCues.value(track: track, segment: index, token: token) {
+                        let result = try SubtitleCueReader.readDetailed(context: context, track: subtitle, format: format, segment: index, token: token)
+                        emptyAfter.withLock { $0 = result.emptyAfter }
+                        return result.cues
+                    }
+                    if let range = emptyAfter.withLock({ $0 }) {
+                        await subtitleCues.markLoaded(track: track, segments: range, value: [])
+                    }
+                }
+                if cues.isEmpty {
+                    let grid = context.subtitleGrid
+                    return .webVTT(WebVTT.emptySegment(startTicks: grid.startTicks(of: index), endTicks: grid.endTicks(of: index)))
                 }
                 return .webVTT(WebVTT.document(cues))
             case .iFramePlaylist:
@@ -677,6 +695,9 @@ final class PlaybackSessionCore: Sendable {
             }
         } catch EnhancedPlayerError.segmentOutOfRange {
             return Response(status: .notFound)
+        } catch EnhancedPlayerError.cancelled {
+            logger.debug("\(fileName): cancelled")
+            return Response(status: .internalServerError)
         } catch {
             if !(error is CancellationError) {
                 logger.error("\(fileName): \(error.localizedDescription)")

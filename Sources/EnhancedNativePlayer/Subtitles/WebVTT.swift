@@ -40,6 +40,29 @@ enum WebVTT {
         return text
     }
 
+    /// A WebVTT segment with no visible text, used when a 10 s text subtitle segment has no
+    /// cues. An empty header-only segment makes AVPlayer scan forward through every following
+    /// empty segment until a cue or `#EXT-X-ENDLIST` (blocking seeks and downloading gigabytes
+    /// on sparse/forced Matroska tracks). Two inset empty-markup cues (`<b></b>`) advance
+    /// AVPlayer's legible buffer past its forward-buffer window with zero rendered characters
+    /// and without interrupting real cues spanning in from the previous segment.
+    static func emptySegment(startTicks: Int64, endTicks: Int64) -> String {
+        let duration = endTicks - startTicks
+        guard duration > 0 else { return header }
+        let inset = min(1_000_000, duration / 4)
+        var text = header
+        if duration >= 6_000_000 {
+            let mid = startTicks + duration / 2
+            text += "\n\(timestamp(startTicks + inset)) --> \(timestamp(mid - inset))\n<b></b>\n"
+            text += "\n\(timestamp(mid + inset)) --> \(timestamp(endTicks - inset))\n<b></b>\n"
+        } else if inset > 0 {
+            text += "\n\(timestamp(startTicks + inset)) --> \(timestamp(endTicks - inset))\n<b></b>\n"
+        } else {
+            text += "\n\(timestamp(startTicks)) --> \(timestamp(endTicks))\n<b></b>\n"
+        }
+        return text
+    }
+
     static func timestamp(_ ticks: Int64) -> String {
         let milliseconds = (ticks + 5_000) / 10_000
         return String(format: "%02lld:%02lld:%02lld.%03lld", milliseconds / 3_600_000, milliseconds / 60_000 % 60, milliseconds / 1000 % 60, milliseconds % 1000)
