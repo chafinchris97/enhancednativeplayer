@@ -62,6 +62,17 @@ struct VideoTrack: Sendable {
     /// The container's mastering display and content light level, for tone mapping the
     /// SDR master's video.
     var hdrMetadata: HDRStaticMetadata? = nil
+    /// Width over height of one pixel, 1:1 when the file doesn't say.
+    var sampleAspect: Rational = Rational(num: 1, den: 1)
+    /// `AVColorPrimaries`, `AVColorTransferCharacteristic`, `AVColorSpace` and `AVColorRange`.
+    var colorPrimaries: Int32 = 2
+    var colorTransfer: Int32 = 2
+    var colorSpace: Int32 = 2
+    var colorRange: Int32 = 0
+    /// Original codec ID (`AVCodecID.rawValue`) and extradata of the source stream, even when
+    /// `rendered != nil` replaces `codec`/`extradata` with the placeholder's.
+    var sourceCodecID: UInt32 = 0
+    var sourceExtradata: [UInt8] = []
 
     /// Dolby Vision profiles 5 and 8, which AVPlayer decodes natively. Profile 7 is dual-layer and unsupported, so it rides `hvc1` as plain HDR10.
     var emitsDolbyVision: Bool {
@@ -179,6 +190,8 @@ struct KeyframeIndex: Sendable {
     var timestamps: [Int64]
     /// Byte offset of each keyframe (cluster position for Matroska), -1 when unknown.
     var positions: [Int64]
+    /// Byte size of each keyframe sample when the container index gives it (MP4 `stsz`), 0 when unknown.
+    var sizes: [Int32] = []
     var timeBase: Rational
     var usesDecodeTimestamps: Bool
     /// pts − dts of the first keyframe, so index timestamps convert to presentation time.

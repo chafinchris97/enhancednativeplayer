@@ -120,15 +120,18 @@ final class EnhancedPlaybackSession: Sendable {
                 end: media.videoEndTimestamp
             )
             let context = RemuxContext(file: file, media: media, plan: plan, token: token)
-            let trickplayRendition = trickplay.flatMap {
+            let trickplayLogger = logger.category(.trickplay)
+            let sharedThumbnailDecoder = SharedThumbnailDecoder(video: context.media.video, logger: trickplayLogger)
+            let trickplayRendition: (any IFrameRendition)? = trickplay.flatMap {
                 TrickplayRendition(
                     $0,
                     duration: plan.segments.reduce(0) { $0 + $1.duration },
                     originSeconds: Double(context.originTicks) / 10_000_000,
                     headers: headers,
-                    logger: logger.category(.trickplay)
+                    logger: trickplayLogger
                 )
-            }
+            } ?? GeneratedTrickplayRendition(context: context, sharedDecoder: sharedThumbnailDecoder, logger: trickplayLogger)
+              ?? DolbyVisionIFrameRendition(context: context, logger: trickplayLogger)
             let player = logger.category(.player)
             player.notice("Probed in \(String(format: "%.0f", Date().timeIntervalSince(started) * 1000)) ms: \(media.keyframes.timestamps.count) keyframes, \(plan.count) segments")
             for line in SessionDescription.media(media, file: url) { player.notice("\(line)") }
@@ -138,6 +141,7 @@ final class EnhancedPlaybackSession: Sendable {
                 segmentsAhead: configuration.segmentsAhead,
                 externalFonts: external.flatMap(\.fonts),
                 trickplay: trickplayRendition,
+                thumbnailDecoder: sharedThumbnailDecoder,
                 logger: logger
             )
         } catch {
@@ -363,7 +367,7 @@ final class EnhancedPlaybackSession: Sendable {
     /// It stops reading when the session stops or `token` is cancelled.
     func makeVideoDecoder(token: CancellationToken) throws -> RenderedVideoDecoder {
         let context = core.context
-        return try RenderedVideoDecoder(file: context.file, media: context.media, originTicks: context.originTicks, token: token, logger: logger.category(.video))
+        return try RenderedVideoDecoder(file: context.file, media: context.media, originTicks: context.originTicks, trickplay: core.playlists.trickplay, token: token, logger: logger.category(.video))
     }
 
     /// Chapter pictures made at once. Each worker has its own reader, connection and decoder:
@@ -381,8 +385,9 @@ final class EnhancedPlaybackSession: Sendable {
             DispatchQueue.global(qos: .utility).async {
                 let started = ContinuousClock.now
                 let state = Mutex((next: 0, pictures: [Duration: Data]()))
+                let sharedDecoder = self.core.thumbnailDecoder
                 DispatchQueue.concurrentPerform(iterations: min(Self.chapterPictureWorkers, chapters.count)) { _ in
-                    guard let thumbnailer = ChapterThumbnailer(file: context.file, media: context.media, token: token, logger: logger) else { return }
+                    guard let thumbnailer = ChapterThumbnailer(file: context.file, media: context.media, sharedDecoder: sharedDecoder, token: token, logger: logger) else { return }
                     while !token.isCancelled {
                         let index = state.withLock { state in
                             defer { state.next += 1 }
@@ -477,6 +482,8 @@ final class PlaybackSessionCore: Sendable {
     let textSubtitles: CollectedTextCues
     let assEvents: ASSEventStore
     let externalFonts: [ASSFont]
+    /// One shared hardware/software thumbnail decoder across chapter pictures, scrubbing and harvesting.
+    let thumbnailDecoder: SharedThumbnailDecoder?
     /// Which tracks the master marks DEFAULT.
     let startSelection = Mutex(StartSelection())
     /// Where the media playlists say playback begins, in seconds of the playlist timeline.
@@ -493,10 +500,11 @@ final class PlaybackSessionCore: Sendable {
     /// How long `iframe.m3u8` waits for a video request before it is withheld.
     static let iFramePlaylistWaitSeconds: Double = 3
 
-    init(context: RemuxContext, directory: SessionDirectory, segmentsAhead: Int, externalFonts: [ASSFont] = [], trickplay: TrickplayRendition? = nil, logger: Logger) {
+    init(context: RemuxContext, directory: SessionDirectory, segmentsAhead: Int, externalFonts: [ASSFont] = [], trickplay: (any IFrameRendition)? = nil, thumbnailDecoder: SharedThumbnailDecoder? = nil, logger: Logger) {
         self.context = context
         self.directory = directory
         self.externalFonts = externalFonts
+        self.thumbnailDecoder = thumbnailDecoder
         self.logger = logger.category(.server)
         self.videoGate = context.media.video.rendered == nil ? nil : VideoStartGate()
         var playlists = PlaylistBuilder(media: context.media, plan: context.plan, subtitleGrid: context.subtitleGrid)
@@ -527,7 +535,7 @@ final class PlaybackSessionCore: Sendable {
             logger: logger.category(.remux),
             fileName: { segment, _ in "video_\(segment).mp4" },
             producer: { _ -> SegmentProducer in
-                context.media.video.rendered == nil ? VideoProducer(context: context, pgs: pgsFrames, textSubtitles: textSubtitles) : PlaceholderVideoProducer(context: context)
+                context.media.video.rendered == nil ? VideoProducer(context: context, pgs: pgsFrames, textSubtitles: textSubtitles, trickplay: trickplay) : PlaceholderVideoProducer(context: context)
             },
             onSeek: onSeek
         )
@@ -540,7 +548,7 @@ final class PlaybackSessionCore: Sendable {
             logger: logger.category(.remux),
             fileName: { segment, _ in "video_sdr_\(segment).mp4" },
             producer: { _ -> SegmentProducer in
-                context.media.video.rendered == nil ? VideoProducer(context: context, rewriter: context.sdrRewriter, pgs: pgsFrames, textSubtitles: textSubtitles) : PlaceholderVideoProducer(context: context, sdr: true)
+                context.media.video.rendered == nil ? VideoProducer(context: context, rewriter: context.sdrRewriter, pgs: pgsFrames, textSubtitles: textSubtitles, trickplay: trickplay) : PlaceholderVideoProducer(context: context, sdr: true)
             },
             onSeek: onSeek
         )
@@ -674,21 +682,21 @@ final class PlaybackSessionCore: Sendable {
                 }
                 return .webVTT(WebVTT.document(cues))
             case .iFramePlaylist:
-                guard let text = playlists.iFramePlaylist() else { return Response(status: .notFound) }
-                // The JPEGs are SDR, so in an HDR master on an SDR display the I-frame entry
-                // is the one thing left, and AVPlayer would play the stills as the video
-                // instead of refusing the master. Held until a video file is asked for, which
-                // says the video variant was taken; without one the item fails on the 404.
-                if context.hasSDRMaster, !(await waitForVideoRequest()) {
+                guard let trickplay = playlists.trickplay, let text = playlists.iFramePlaylist() else { return Response(status: .notFound) }
+                // SDR JPEGs in an HDR master on an SDR display are the one thing left, so
+                // AVPlayer would play the stills as the video instead of refusing the master.
+                // Held until a video file is asked for, which says the video variant was taken;
+                // without one the item fails on the 404.
+                if context.hasSDRMaster, trickplay.videoRange == .sdr, !(await waitForVideoRequest()) {
                     iFramePlaylistWithheld.withLock { $0 = true }
                     logger.info("iframe.m3u8 withheld: no video asked for within \(Self.iFramePlaylistWaitSeconds) s, so the video variant was refused")
                     return Response(status: .notFound)
                 }
-                playlists.trickplay?.prefetch(fromPlaylistSeconds: startOffset.withLock { $0 } ?? 0)
+                trickplay.prefetch(fromPlaylistSeconds: startOffset.withLock { $0 } ?? 0)
                 return .playlist(text)
             case .iFrameInit:
                 guard let trickplay = playlists.trickplay else { return Response(status: .notFound) }
-                return .mp4(trickplay.initSegment, audio: false)
+                return .mp4(try await trickplay.initSegmentData(), audio: false)
             case .iFrameSegment(let index):
                 guard let trickplay = playlists.trickplay else { return Response(status: .notFound) }
                 return .mp4(try await trickplay.fragment(index), audio: false)
@@ -750,6 +758,7 @@ final class PlaybackSessionCore: Sendable {
     func shutdown() {
         context.token.cancel()
         playlists.trickplay?.stop()
+        thumbnailDecoder?.stop()
         stopSegments()
         context.file.close()
         directory.remove()

@@ -148,6 +148,7 @@ final class HTTPConnection: Sendable {
     private struct State {
         var busy = false
         var closing = false
+        var activeRequest: Task<Response, Never>?
     }
 
     private let connection: NWConnection
@@ -174,12 +175,21 @@ final class HTTPConnection: Sendable {
         if idle { connection.cancel() }
     }
 
-    func run(handler: @Sendable (HTTPRequest) async -> Response) async {
-        connection.stateUpdateHandler = { [connection] newState in
-            if case .failed = newState { connection.cancel() }
+    func run(handler: @escaping @Sendable (HTTPRequest) async -> Response) async {
+        connection.stateUpdateHandler = { [weak self, connection] newState in
+            switch newState {
+            case .failed, .cancelled:
+                self?.state.withLock { $0.activeRequest }?.cancel()
+                connection.cancel()
+            default:
+                break
+            }
         }
         connection.start(queue: queue)
-        defer { connection.cancel() }
+        defer {
+            state.withLock { $0.activeRequest }?.cancel()
+            connection.cancel()
+        }
 
         var buffer = Data()
         while true {
@@ -196,7 +206,10 @@ final class HTTPConnection: Sendable {
 
             let response: Response
             if request.method == "GET" {
-                response = await handler(request)
+                let task = Task { await handler(request) }
+                state.withLock { $0.activeRequest = task }
+                response = await task.value
+                state.withLock { $0.activeRequest = nil }
             } else {
                 response = Response(status: .methodNotAllowed, headers: [("Allow", "GET")])
             }

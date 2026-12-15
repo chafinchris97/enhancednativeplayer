@@ -51,7 +51,7 @@ final class PixelBufferConverter {
         return width * height * 3 / 2 * bytesPerSample
     }
 
-    private func pixelBuffer(for frame: UnsafePointer<AVFrame>) -> CVPixelBuffer? {
+    func pixelBuffer(for frame: UnsafePointer<AVFrame>) -> CVPixelBuffer? {
         let format = AVPixelFormat(rawValue: frame.pointee.format)
         let fullRange = format == AV_PIX_FMT_YUVJ420P || frame.pointee.color_range == AVCOL_RANGE_JPEG
         let tenBit: Bool

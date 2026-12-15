@@ -65,6 +65,7 @@ final class RenderedVideoDecoder {
         return stageTimes
     }
     private let logger: Logger
+    private let trickplay: (any IFrameRendition)?
     /// A damaged stream fails every packet or frame alike.
     private let throttle = LogThrottle()
 
@@ -81,8 +82,9 @@ final class RenderedVideoDecoder {
         }
     }
 
-    init(file: RemoteFile, media: MediaInfo, originTicks: Int64, token: CancellationToken, logger: Logger) throws {
+    init(file: RemoteFile, media: MediaInfo, originTicks: Int64, trickplay: (any IFrameRendition)? = nil, token: CancellationToken, logger: Logger) throws {
         self.logger = logger
+        self.trickplay = trickplay
         let video = media.video
         guard let source = video.rendered else { throw EnhancedPlayerError.unsupportedVideoCodec("none") }
         codecName = source.codecName
@@ -188,6 +190,11 @@ final class RenderedVideoDecoder {
         guard let sample = converted else {
             throttle.log(logger, .warning, key: "convert") { "Video frame in pixel format \(frame.pointee.format) not converted" }
             return nil
+        }
+        if let trickplay,
+           frame.pointee.flags & AV_FRAME_FLAG_KEY != 0 || frame.pointee.pict_type == AV_PICTURE_TYPE_I,
+           let buffer = CMSampleBufferGetImageBuffer(sample) {
+            trickplay.harvest(playlistTicks: start, pixelBuffer: buffer)
         }
         return DecodedFrame(sample: sample, start: start, end: end)
     }

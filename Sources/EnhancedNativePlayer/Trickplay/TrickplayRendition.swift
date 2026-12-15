@@ -1,8 +1,40 @@
 import CoreGraphics
+import CoreVideo
 import Foundation
 import ImageIO
 import Logging
 import UniformTypeIdentifiers
+
+/// An HLS `#EXT-X-I-FRAME-STREAM-INF` rendition backing `iframe.m3u8`, `init_iframe.mp4` and
+/// `iframe_{n}.mp4`. Conformed to by `TrickplayRendition` (sprite sheets),
+/// `GeneratedTrickplayRendition` (on-the-fly JPEGs from the video) and
+/// `DolbyVisionIFrameRendition` (Dolby Vision profile 5 keyframes).
+protocol IFrameRendition: Sendable {
+    var width: Int { get }
+    var height: Int { get }
+    var codecs: String { get }
+    var videoRange: VideoRange { get }
+    var bandwidth: Int { get }
+    var averageBandwidth: Int { get }
+    var entryCount: Int { get }
+    func entryDuration(_ index: Int) -> Double
+    func initSegmentData() async throws -> Data
+    func fragment(_ index: Int) async throws -> Data
+    func prefetch(fromPlaylistSeconds seconds: Double)
+    func stop()
+    /// Whether `harvest(keyframeTimestamp:packetData:)` wants a copy of this keyframe's bytes.
+    func wantsHarvest(keyframeTimestamp: Int64) -> Bool
+    /// Opportunistically hands over a compressed keyframe packet already read by `VideoProducer`.
+    func harvest(keyframeTimestamp: Int64, packetData: Data)
+    /// Opportunistically hands over a decoded keyframe buffer already produced by `RenderedVideoDecoder`.
+    func harvest(playlistTicks: Int64, pixelBuffer: CVPixelBuffer)
+}
+
+extension IFrameRendition {
+    func wantsHarvest(keyframeTimestamp: Int64) -> Bool { false }
+    func harvest(keyframeTimestamp: Int64, packetData: Data) {}
+    func harvest(playlistTicks: Int64, pixelBuffer: CVPixelBuffer) {}
+}
 
 /// The I-frame rendition built from trickplay sprite sheets: `iframe.m3u8` has one entry per
 /// second of the playlist timeline, and `iframe_{n}.mp4` is the thumbnail showing at that second,
@@ -11,7 +43,7 @@ import UniformTypeIdentifiers
 ///
 /// Sheets are fetched when a thumbnail in them is first asked for. A sheet is decoded once and all
 /// of its thumbnails encoded as JPEG together; those stay in memory for the session (a few MB).
-final class TrickplayRendition: Sendable {
+final class TrickplayRendition: IFrameRendition, Sendable {
     /// A JPEG over this is encoded again at a lower quality, so the master's BANDWIDTH holds.
     static let maxStillBytes = 64 * 1024
     static let qualities: [CGFloat] = [0.8, 0.6, 0.4]
@@ -44,6 +76,13 @@ final class TrickplayRendition: Sendable {
         self.tiles = TrickplayTileStore(index: index, headers: headers, logger: logger)
         logger.info("Trickplay: \(index.count) thumbnails of \(trickplay.width)x\(trickplay.height) every \(trickplay.interval) ms in \(trickplay.sheets.count) sheets of \(trickplay.tileWidth)x\(trickplay.tileHeight)")
     }
+
+    var width: Int { trickplay.width }
+    var height: Int { trickplay.height }
+    var codecs: String { "mjpg" }
+    var videoRange: VideoRange { .sdr }
+
+    func initSegmentData() async throws -> Data { initSegment }
 
     /// One entry per second; the last one takes what is left.
     var entryCount: Int {

@@ -1,22 +1,21 @@
+import CoreVideo
 import EPLibavcodec
 import EPLibavformat
 import EPLibavutil
-import CoreImage
-import CoreVideo
 import Foundation
-import ImageIO
 import Logging
 
 /// Pictures for chapters that have none: the video at each chapter's start, as a JPEG.
 ///
 /// Only keyframes are decoded, each on its own, so a picture costs one packet read and one
-/// frame decoded, never the frames between a keyframe and an exact time. The first keyframe at
+/// frame decoded, never the frames between a keyframe and an exact time. Hardware VideoToolbox
+/// handles H.264 / HEVC (and hardware AV1), with FFmpeg as fallback. The first keyframe at
 /// or after the chapter's start is tried first; a nearly black one (a fade, a title card's lead-in)
 /// gives way to a later keyframe of the same chapter, up to `attempts` in all, and the brightest
 /// one tried is kept.
 ///
-/// It reads through the session's `RemoteFile` with a lookup reader of its own, so playback's
-/// connection is never moved. Not thread-safe: one thread uses it at a time.
+/// Reads through a cache-first small-range fetcher of its own, so playback's connection and block
+/// cache are never disturbed. Not thread-safe: one thread uses it at a time.
 final class ChapterThumbnailer {
     /// The picture's height in pixels, at most; its width follows the video's display aspect.
     static let height = 360
@@ -27,111 +26,107 @@ final class ChapterThumbnailer {
     /// Average luma below this share of the nominal range counts as black.
     static let darkLevel = 0.08
 
-    private let demuxer: Demuxer
-    private var codec: UnsafeMutablePointer<AVCodecContext>?
+    private let file: RemoteFile
+    private let fetcher: SmallRangeFetcher
+    private var demuxer: Demuxer?
+    private let decoder: SharedThumbnailDecoder
+    private let ownsDecoder: Bool
     private let streamIndex: Int32
-    private let converter: PixelBufferConverter
     private let packet = Packet()
     private let token: CancellationToken
     private let logger: Logger
-    /// Index timestamps, and each keyframe's presentation time in the file's timeline (100 ns ticks).
+    /// Index timestamps, byte positions, optional sample sizes (MP4) and presentation times (100 ns ticks).
     private let keyframes: [Int64]
+    private let positions: [Int64]
+    private let sizes: [Int32]
+    private let usesDirectSamples: Bool
     private let keyframeTicks: [Int64]
-    private let sampleAspect: Rational
-
-    private static let context = CIContext(options: [.cacheIntermediates: false])
+    private let targetSize: (width: Int, height: Int)
 
     /// Nil when the video can't be pictured here: Dolby Vision profile 5 has no base layer
     /// a plain decoder shows in the right colours, and some codecs have no decoder in the build.
-    init?(file: RemoteFile, media: MediaInfo, token: CancellationToken, logger: Logger) {
-        self.logger = logger
-        self.token = token
+    init?(file: RemoteFile, media: MediaInfo, sharedDecoder: SharedThumbnailDecoder? = nil, token: CancellationToken, logger: Logger) {
         let video = media.video
-        if video.dolbyVision?.profile == 5 { return nil }
-        guard let demuxer = try? Demuxer(file: file, token: token, findStreamInfo: false, role: .lookup) else { return nil }
-        self.demuxer = demuxer
-        demuxer.discardAll(except: [video.streamIndex])
-        streamIndex = video.streamIndex
+        guard KeyframeThumbnailDecoder.canDecode(video) else {
+            if video.dolbyVision?.profile != 5 {
+                logger.notice("No decoder for \(video.rendered?.codecName ?? "\(video.codec)") video; chapters keep no pictures")
+            }
+            return nil
+        }
+        guard let decoder = sharedDecoder ?? SharedThumbnailDecoder(video: video, logger: logger) else {
+            return nil
+        }
+        let fetcher = file.makeSmallRangeFetcher()
+        let usesDirect = media.keyframes.usesDecodeTimestamps && media.keyframes.sizes.count == media.keyframes.timestamps.count
+        var openedDemuxer: Demuxer?
+        if !usesDirect {
+            guard let demuxer = try? Demuxer(file: file, smallRange: fetcher, token: token) else {
+                fetcher.close()
+                if sharedDecoder == nil { decoder.stop() }
+                return nil
+            }
+            demuxer.discardAll(except: [video.streamIndex])
+            openedDemuxer = demuxer
+        }
+
+        self.file = file
+        self.fetcher = fetcher
+        self.demuxer = openedDemuxer
+        self.decoder = decoder
+        self.ownsDecoder = sharedDecoder == nil
+        self.streamIndex = video.streamIndex
+        self.token = token
+        self.logger = logger
         let shift = media.keyframes.usesDecodeTimestamps ? media.keyframes.presentationOffset : 0
         let timeBase = media.keyframes.timeBase
-        keyframes = media.keyframes.timestamps
-        keyframeTicks = keyframes.map { timeBase.rescaleNearest($0 + shift, to: .ticks) }
-
-        let parameters = demuxer.stream(video.streamIndex).pointee.codecpar!.pointee
-        let aspect = Rational(parameters.sample_aspect_ratio)
-        sampleAspect = aspect.isValid ? aspect : Rational(num: 1, den: 1)
-        let source = video.rendered ?? RenderedVideoSource(
-            codecID: parameters.codec_id.rawValue,
-            codecName: String(cString: avcodec_get_name(parameters.codec_id)),
-            pixelFormat: parameters.format,
-            sampleAspect: sampleAspect,
-            colorPrimaries: Int32(parameters.color_primaries.rawValue),
-            colorTransfer: Int32(parameters.color_trc.rawValue),
-            colorSpace: Int32(parameters.color_space.rawValue),
-            colorRange: Int32(parameters.color_range.rawValue)
+        self.keyframes = media.keyframes.timestamps
+        self.positions = media.keyframes.positions
+        self.sizes = media.keyframes.sizes
+        self.usesDirectSamples = usesDirect
+        self.keyframeTicks = keyframes.map { timeBase.rescaleNearest($0 + shift, to: .ticks) }
+        self.targetSize = KeyframeThumbnailDecoder.targetSize(
+            width: video.width,
+            height: video.height,
+            sampleAspect: video.sampleAspect,
+            maxWidth: Int.max,
+            maxHeight: Self.height
         )
-        converter = PixelBufferConverter(source: source)
-
-        guard let decoder = VideoRoute.decoder(for: parameters.codec_id) else {
-            logger.notice("No decoder for \(source.codecName) video; chapters keep no pictures")
-            return nil
-        }
-        var ctx = avcodec_alloc_context3(decoder)
-        guard let context = ctx else { return nil }
-        let stream = demuxer.stream(video.streamIndex)
-        guard avcodec_parameters_to_context(context, stream.pointee.codecpar) >= 0 else {
-            avcodec_free_context(&ctx)
-            return nil
-        }
-        context.pointee.pkt_timebase = stream.pointee.time_base
-        // One frame at a time: frame threads would only hold it back.
-        context.pointee.thread_count = 0
-        context.pointee.thread_type = FF_THREAD_SLICE
-        // Deblocking and SAO are a large share of a 4K intra frame's decode, and invisible at 360 lines.
-        context.pointee.skip_loop_filter = AVDISCARD_ALL
-        guard avcodec_open2(context, decoder, nil) >= 0 else {
-            avcodec_free_context(&ctx)
-            return nil
-        }
-        codec = context
     }
 
     deinit {
-        avcodec_free_context(&codec)
+        fetcher.close()
+        if ownsDecoder { decoder.stop() }
     }
 
     /// A JPEG of the chapter running over `range` (the file's timeline), nil when no keyframe
     /// in or before it decodes.
     func picture(for range: Range<Duration>) -> Data? {
-        let start = Int64((range.lowerBound.timeInterval * 1e7).rounded())
-        let end = Int64((range.upperBound.timeInterval * 1e7).rounded())
-        var candidates: [Int] = []
-        var from = start
-        while candidates.count < Self.attempts {
-            let index = firstKeyframe(atOrAfter: from)
-            guard index < keyframeTicks.count, keyframeTicks[index] < end else { break }
-            candidates.append(index)
-            from = keyframeTicks[index] + Self.retryStep
-        }
-        // No keyframe inside the chapter: the one it starts in.
-        if candidates.isEmpty, let before = keyframeTicks.lastIndex(where: { $0 <= start }) { candidates = [before] }
-
-        var best: (frame: UnsafeMutablePointer<AVFrame>, brightness: Double)?
-        defer { if let best { free(best.frame) } }
-        for index in candidates {
-            if token.isCancelled { return nil }
-            guard let frame = decodeKeyframe(index) else { continue }
-            let brightness = Self.brightness(frame)
-            if let current = best, current.brightness >= brightness {
-                free(frame)
-            } else {
-                if let current = best { free(current.frame) }
-                best = (frame, brightness)
+        autoreleasepool {
+            let start = Int64((range.lowerBound.timeInterval * 1e7).rounded())
+            let end = Int64((range.upperBound.timeInterval * 1e7).rounded())
+            var candidates: [Int] = []
+            var from = start
+            while candidates.count < Self.attempts {
+                let index = firstKeyframe(atOrAfter: from)
+                guard index < keyframeTicks.count, keyframeTicks[index] < end else { break }
+                candidates.append(index)
+                from = keyframeTicks[index] + Self.retryStep
             }
-            if brightness >= Self.darkLevel { break }
+            // No keyframe inside the chapter: the one it starts in.
+            if candidates.isEmpty, let before = keyframeTicks.lastIndex(where: { $0 <= start }) { candidates = [before] }
+
+            var best: (buffer: CVPixelBuffer, brightness: Double)?
+            for index in candidates {
+                if token.isCancelled { return nil }
+                guard let decoded = decodeKeyframe(index) else { continue }
+                if best == nil || decoded.brightness > best!.brightness {
+                    best = decoded
+                }
+                if decoded.brightness >= Self.darkLevel { break }
+            }
+            guard let best else { return nil }
+            return KeyframeThumbnailDecoder.encode(best.buffer, targetSize: targetSize, maxBytes: Int.max, qualities: [0.8])
         }
-        guard let best else { return nil }
-        return jpeg(best.frame)
     }
 
     private func firstKeyframe(atOrAfter ticks: Int64) -> Int {
@@ -143,13 +138,29 @@ final class ChapterThumbnailer {
         return low
     }
 
-    /// Seeks to keyframe `index` and decodes it alone.
-    private func decodeKeyframe(_ index: Int) -> UnsafeMutablePointer<AVFrame>? {
-        guard let codec else { return nil }
-        avcodec_flush_buffers(codec)
+    /// Reads keyframe `index` (exact MP4 byte range or demuxer seek) and decodes it alone.
+    private func decodeKeyframe(_ index: Int) -> (buffer: CVPixelBuffer, brightness: Double)? {
+        if usesDirectSamples, index < positions.count, index < sizes.count {
+            let pos = positions[index]
+            let size = Int64(sizes[index])
+            if pos >= 0, size > 0 {
+                do {
+                    let bytes = try fetcher.read(offset: pos, end: pos + size, token: token)
+                    if let decoded = decoder.decodeAndMeasure(bytes) { return decoded }
+                } catch {
+                    if !token.isCancelled { logger.debug("Chapter picture: keyframe \(index) not read directly: \(error)") }
+                    return nil
+                }
+            }
+        }
+        if demuxer == nil {
+            guard let opened = try? Demuxer(file: file, smallRange: fetcher, token: token) else { return nil }
+            opened.discardAll(except: [streamIndex])
+            demuxer = opened
+        }
+        guard let demuxer else { return nil }
         do {
             try demuxer.seek(stream: streamIndex, timestamp: keyframes[index])
-            // The seek lands on the index entry; its keyframe is the stream's next key packet.
             var found = false
             for _ in 0..<64 {
                 guard try demuxer.read(into: packet) else { break }
@@ -163,72 +174,8 @@ final class ChapterThumbnailer {
             if !token.isCancelled { logger.debug("Chapter picture: keyframe \(index) not read: \(error)") }
             return nil
         }
-        guard avcodec_send_packet(codec, packet.pointer) >= 0 else { return nil }
-        packet.unref()
-        guard let frame = av_frame_alloc() else { return nil }
-        var received = avcodec_receive_frame(codec, frame)
-        if received == FF.errorEAGAIN {
-            avcodec_send_packet(codec, nil)
-            received = avcodec_receive_frame(codec, frame)
-        }
-        guard received == 0 else {
-            free(frame)
-            return nil
-        }
-        return frame
-    }
-
-    /// Average luma over a grid of samples, 0 at nominal black and 1 at nominal white.
-    private static func brightness(_ frame: UnsafePointer<AVFrame>) -> Double {
-        let format = AVPixelFormat(rawValue: frame.pointee.format)
-        let tenBit = format == AV_PIX_FMT_YUV420P10LE
-        let fullRange = format == AV_PIX_FMT_YUVJ420P || frame.pointee.color_range == AVCOL_RANGE_JPEG
-        let width = Int(frame.pointee.width), height = Int(frame.pointee.height)
-        guard let plane = frame.pointee.data.0, width > 0, height > 0 else { return 0 }
-        let stride = Int(frame.pointee.linesize.0)
-        var total = 0.0, count = 0.0
-        for row in 0..<36 {
-            let y = (row * 2 + 1) * height / 72
-            for column in 0..<64 {
-                let x = (column * 2 + 1) * width / 128
-                let value = tenBit
-                    ? Double(UnsafeRawPointer(plane + y * stride).assumingMemoryBound(to: UInt16.self)[x]) / 4
-                    : Double(plane[y * stride + x])
-                total += value
-                count += 1
-            }
-        }
-        let (black, white) = fullRange ? (0.0, 255.0) : (16.0, 235.0)
-        return (total / count - black) / (white - black)
-    }
-
-    private func jpeg(_ frame: UnsafePointer<AVFrame>) -> Data? {
-        // The converter's samples carry the frame's colour, which Core Image reads off the buffer.
-        guard let sample = converter.sample(for: frame, start: 0, end: 1), let buffer = CMSampleBufferGetImageBuffer(sample) else {
-            logger.debug("Chapter picture: pixel format \(frame.pointee.format) not converted")
-            return nil
-        }
-        var image: CIImage
-        if #available(iOS 18, tvOS 18, macOS 15, *) {
-            image = CIImage(cvPixelBuffer: buffer, options: [.toneMapHDRtoSDR: true])
-        } else {
-            image = CIImage(cvPixelBuffer: buffer)
-        }
-        let pixelHeight = Double(frame.pointee.height)
-        let scale = min(1, Double(Self.height) / pixelHeight)
-        let frameAspect = Rational(frame.pointee.sample_aspect_ratio)
-        let aspect = (frameAspect.isValid ? frameAspect : sampleAspect).doubleValue
-        image = image.applyingFilter("CILanczosScaleTransform", parameters: [
-            kCIInputScaleKey: scale,
-            kCIInputAspectRatioKey: aspect,
-        ])
-        guard let sRGB = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        let options = [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.8]
-        return Self.context.jpegRepresentation(of: image, colorSpace: sRGB, options: options)
-    }
-
-    private func free(_ frame: UnsafeMutablePointer<AVFrame>) {
-        var pointer: UnsafeMutablePointer<AVFrame>? = frame
-        av_frame_free(&pointer)
+        defer { packet.unref() }
+        let codecParams = UnsafePointer(demuxer.stream(streamIndex).pointee.codecpar)
+        return decoder.decodeAndMeasure(packet, codecParameters: codecParams)
     }
 }

@@ -57,6 +57,7 @@ final class RangeConnection: @unchecked Sendable {
     private let offset: Int64
     /// The byte after the last one asked for; nil asks for the rest of the file.
     private let end: Int64?
+    private let requestTimeout: TimeInterval
     /// A finished response whose socket this request may be sent on.
     private var previous: RangeConnection?
     /// Whether the request went out on a socket an earlier response used.
@@ -80,11 +81,12 @@ final class RangeConnection: @unchecked Sendable {
     private var failure: Error?
     private var timer: DispatchWorkItem?
 
-    init(url: URL, headers: [String: String], offset: Int64, end: Int64? = nil, reusing previous: RangeConnection? = nil, queue: DispatchQueue) {
+    init(url: URL, headers: [String: String], offset: Int64, end: Int64? = nil, reusing previous: RangeConnection? = nil, timeout: TimeInterval = RangeConnection.timeout, queue: DispatchQueue) {
         self.url = url
         self.headers = headers
         self.offset = offset
         self.end = end
+        self.requestTimeout = timeout
         self.previous = end == nil ? nil : previous
         self.queue = queue
     }
@@ -405,7 +407,7 @@ final class RangeConnection: @unchecked Sendable {
         timer?.cancel()
         let item = DispatchWorkItem { [weak self] in self?.fail(Failure.timedOut) }
         timer = item
-        queue.asyncAfter(deadline: .now() + Self.timeout, execute: item)
+        queue.asyncAfter(deadline: .now() + requestTimeout, execute: item)
     }
 }
 

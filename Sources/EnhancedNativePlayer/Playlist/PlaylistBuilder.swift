@@ -7,7 +7,7 @@ struct PlaylistBuilder: Sendable {
     let plan: SegmentPlan
     let subtitleGrid: SubtitleGrid
     /// The thumbnails behind `iframe.m3u8`, nil when the session has none.
-    var trickplay: TrickplayRendition?
+    var trickplay: (any IFrameRendition)?
 
     static let audioGroup = "audio"
     static let subtitleGroup = "subtitles"
@@ -117,13 +117,13 @@ struct PlaylistBuilder: Sendable {
         attributes.append("CLOSED-CAPTIONS=NONE")
         lines.append("#EXT-X-STREAM-INF:" + attributes.joined(separator: ","))
         lines.append(sdr ? "video_sdr.m3u8" : "video.m3u8")
-        if let trickplay {
+        if let trickplay, !sdr || trickplay.videoRange == .sdr {
             let attributes = [
                 "BANDWIDTH=\(trickplay.bandwidth)",
                 "AVERAGE-BANDWIDTH=\(trickplay.averageBandwidth)",
-                "CODECS=\"mjpg\"",
-                "RESOLUTION=\(trickplay.trickplay.width)x\(trickplay.trickplay.height)",
-                "VIDEO-RANGE=SDR",
+                "CODECS=\"\(trickplay.codecs)\"",
+                "RESOLUTION=\(trickplay.width)x\(trickplay.height)",
+                "VIDEO-RANGE=\(trickplay.videoRange.rawValue)",
                 "URI=\"iframe.m3u8\"",
             ]
             lines.append("#EXT-X-I-FRAME-STREAM-INF:" + attributes.joined(separator: ","))

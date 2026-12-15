@@ -256,6 +256,91 @@ final class RemoteFile: @unchecked Sendable {
         retire(reader.fetch)
     }
 
+    /// Whether the remote server has throttled this session with 429 or 503.
+    var isThrottled: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return connectionLimit != nil || holdUntil != nil
+    }
+
+    /// A lightweight, cache-first small-range fetcher for random-access reads such as trickplay
+    /// thumbnails. Reads from the session cache when present; on a miss, issues a bounded
+    /// keep-alive range request for only the requested bytes without polluting the playback
+    /// block cache or pinning disk blocks.
+    func makeSmallRangeFetcher() -> SmallRangeFetcher {
+        SmallRangeFetcher(file: self, headers: headers)
+    }
+
+    /// Returns `[offset ..< end]` if every overlapping block is already in memory or on disk.
+    /// Does not modify pinned blocks or trigger network I/O.
+    fileprivate func cachedRange(offset: Int64, end: Int64, token: CancellationToken) throws -> Data? {
+        guard offset >= 0, end > offset, end <= length else { return Data() }
+        let firstBlock = Int(offset / Int64(blockSize))
+        let lastBlock = Int((end - 1) / Int64(blockSize))
+        var out = Data()
+        out.reserveCapacity(Int(end - offset))
+        for blockIndex in firstBlock...lastBlock {
+            condition.lock()
+            if closed || token.isCancelled {
+                condition.unlock()
+                throw EnhancedPlayerError.cancelled
+            }
+            var blockData = pinned[blockIndex] ?? memory[blockIndex] ?? pendingDisk[blockIndex]
+            if blockData == nil, disk[blockIndex] != nil {
+                let url = blockURL(blockIndex)
+                condition.unlock()
+                blockData = try? Data(contentsOf: url)
+                condition.lock()
+                if closed || token.isCancelled {
+                    condition.unlock()
+                    throw EnhancedPlayerError.cancelled
+                }
+            }
+            condition.unlock()
+            guard let blockData else { return nil }
+            let blockStart = Int64(blockIndex) * Int64(blockSize)
+            let sliceStart = Int(max(offset, blockStart) - blockStart)
+            let sliceEnd = Int(min(end, blockStart + Int64(blockData.count)) - blockStart)
+            guard sliceEnd > sliceStart, sliceEnd <= blockData.count else { return nil }
+            out.append(blockData[sliceStart..<sliceEnd])
+        }
+        return out.count == Int(end - offset) ? out : nil
+    }
+
+    /// Current fetch target URL and any active server throttle deadline.
+    fileprivate func smallRangeTarget(token: CancellationToken) throws -> (url: URL, holdUntil: ContinuousClock.Instant?, throttled: Bool) {
+        condition.lock()
+        defer { condition.unlock() }
+        if closed || token.isCancelled { throw EnhancedPlayerError.cancelled }
+        if let holdUntil, ContinuousClock.now >= holdUntil {
+            self.holdUntil = nil
+        }
+        return (target, holdUntil, connectionLimit != nil)
+    }
+
+    fileprivate func smallRangeNoteAnswered(_ answered: URL) {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !closed else { return }
+        noteAnswered(answered)
+    }
+
+    fileprivate func smallRangeResetRedirectIfMatching(_ failedURL: URL) -> URL? {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !closed, target == failedURL, target != url else { return nil }
+        logger.notice("Source redirect target answered 4xx; going back to the file's URL")
+        target = url
+        return url
+    }
+
+    fileprivate func smallRangeNoteThrottled(status: Int, retryAfter: TimeInterval?) {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !closed else { return }
+        noteThrottled(status: status, retryAfter: retryAfter)
+    }
+
     /// Returns block `index`, fetching it if needed. Blocks the calling thread.
     func block(_ index: Int, for reader: Reader, token: CancellationToken) throws -> Data {
         let asked = ContinuousClock.now
@@ -933,5 +1018,209 @@ final class RemoteCursor {
         guard target >= 0 else { return -1 }
         position = target
         return target
+    }
+}
+
+/// Fetches exact small byte ranges from a `RemoteFile`, checking the shared block cache first
+/// and otherwise reusing a single keep-alive HTTP socket. Not thread-safe across concurrent
+/// `read` calls on the same instance (one fetcher per worker), though `close()` is thread-safe.
+final class SmallRangeFetcher: @unchecked Sendable {
+    private static let idleCloseSeconds = 15
+    /// Short timeout for small random-access thumbnail reads so a silently dropped keep-alive
+    /// socket fails over to a fresh socket instead of freezing scrubbing for 30 s.
+    private static let requestTimeout: TimeInterval = 5
+
+    private let file: RemoteFile
+    private let headers: [String: String]
+    private let queue = DispatchQueue(label: "ENP.source.smallRange")
+    private let lock = NSLock()
+    private var idle: RangeConnection?
+    private var active: RangeConnection?
+    private var closed = false
+
+    fileprivate init(file: RemoteFile, headers: [String: String]) {
+        self.file = file
+        self.headers = headers
+    }
+
+    deinit { close() }
+
+    var fileLength: Int64 { file.length }
+
+    func close() {
+        let (toCancelActive, toCancelIdle): (RangeConnection?, RangeConnection?) = lock.withLock {
+            closed = true
+            defer { active = nil; idle = nil }
+            return (active, idle)
+        }
+        toCancelActive?.cancel()
+        toCancelIdle?.cancel()
+    }
+
+    /// Reads `[offset ..< min(end, file.length)]`. Checks `RemoteFile`'s RAM and disk cache
+    /// first; on a miss, fetches only that exact range over a reused keep-alive connection.
+    func read(offset: Int64, end: Int64, token: CancellationToken) throws -> Data {
+        let clampedEnd = min(end, file.length)
+        guard offset >= 0, clampedEnd > offset else { return Data() }
+        if lock.withLock({ closed }) || token.isCancelled { throw EnhancedPlayerError.cancelled }
+
+        if let cached = try file.cachedRange(offset: offset, end: clampedEnd, token: token) {
+            return cached
+        }
+
+        var attempt = 0
+        while true {
+            let (target, holdUntil, throttled) = try file.smallRangeTarget(token: token)
+            if let holdUntil {
+                while ContinuousClock.now < holdUntil {
+                    if lock.withLock({ closed }) || token.isCancelled { throw EnhancedPlayerError.cancelled }
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+            }
+            do {
+                return try fetchOnce(url: target, offset: offset, end: clampedEnd, keepIdle: !throttled, token: token)
+            } catch let error as RangeConnection.Failure {
+                if case .cancelled = error { throw EnhancedPlayerError.cancelled }
+                if case .status(let status) = error, (400..<500).contains(status),
+                   file.smallRangeResetRedirectIfMatching(target) != nil, attempt == 0 {
+                    attempt += 1
+                    continue
+                }
+                if case .throttled(let status, let retryAfter) = error {
+                    file.smallRangeNoteThrottled(status: status, retryAfter: retryAfter)
+                    if attempt < 1, let wait = retryAfter, wait <= 2, !token.isCancelled, !lock.withLock({ closed }) {
+                        attempt += 1
+                        continue
+                    }
+                    throw EnhancedPlayerError.http(status: status, url: target)
+                }
+                if attempt < 2, isTransient(error), !token.isCancelled, !lock.withLock({ closed }) {
+                    attempt += 1
+                    continue
+                }
+                throw Self.mapError(error, url: target)
+            }
+        }
+    }
+
+    private func fetchOnce(url: URL, offset: Int64, end: Int64, keepIdle: Bool, token: CancellationToken) throws -> Data {
+        let reused: RangeConnection? = lock.withLock {
+            guard !closed else { return nil }
+            defer { idle = nil }
+            return idle
+        }
+        if lock.withLock({ closed }) || token.isCancelled {
+            reused?.cancel()
+            throw EnhancedPlayerError.cancelled
+        }
+
+        let connection = RangeConnection(url: url, headers: headers, offset: offset, end: end, reusing: reused, timeout: Self.requestTimeout, queue: queue)
+        let installed: Bool = lock.withLock {
+            guard !closed else { return false }
+            active = connection
+            return true
+        }
+        guard installed else {
+            connection.cancel()
+            throw EnhancedPlayerError.cancelled
+        }
+        defer {
+            lock.withLock {
+                if active === connection { active = nil }
+            }
+        }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        let resultBox = Mutex<Result<Data, Error>>(.failure(RangeConnection.Failure.cancelled))
+        let expected = Int(end - offset)
+        let bufferBox = Mutex(Data())
+        bufferBox.withLock { $0.reserveCapacity(expected) }
+
+        @Sendable func readLoop() {
+            connection.read { result in
+                switch result {
+                case .success(let chunk?):
+                    bufferBox.withLock { $0.append(chunk) }
+                    readLoop()
+                case .success(nil):
+                    let data = bufferBox.withLock { $0 }
+                    resultBox.withLock { $0 = .success(data) }
+                    semaphore.signal()
+                case .failure(let error):
+                    resultBox.withLock { $0 = .failure(error) }
+                    semaphore.signal()
+                }
+            }
+        }
+
+        connection.start { [file] headResult in
+            switch headResult {
+            case .success(let head):
+                file.smallRangeNoteAnswered(head.url)
+                readLoop()
+            case .failure(let error):
+                resultBox.withLock { $0 = .failure(error) }
+                semaphore.signal()
+            }
+        }
+
+        while semaphore.wait(timeout: .now() + .milliseconds(50)) == .timedOut {
+            if lock.withLock({ closed }) || token.isCancelled {
+                connection.cancel()
+                _ = semaphore.wait(timeout: .now() + .seconds(1))
+                throw EnhancedPlayerError.cancelled
+            }
+        }
+
+        let result = resultBox.withLock { $0 }
+        switch result {
+        case .success(let data):
+            if keepIdle {
+                park(connection)
+            } else {
+                connection.cancel()
+            }
+            return data
+        case .failure(let error):
+            connection.cancel()
+            throw error
+        }
+    }
+
+    private func park(_ connection: RangeConnection) {
+        let shouldPark: Bool = lock.withLock {
+            guard !closed else { return false }
+            idle?.cancel()
+            idle = connection
+            return true
+        }
+        guard shouldPark else { return connection.cancel() }
+        queue.asyncAfter(deadline: .now() + .seconds(Self.idleCloseSeconds)) { [weak self, connection] in
+            guard let self else { return }
+            let dropped: Bool = self.lock.withLock {
+                guard self.idle === connection else { return false }
+                self.idle = nil
+                return true
+            }
+            if dropped { connection.cancel() }
+        }
+    }
+
+    private func isTransient(_ error: RangeConnection.Failure) -> Bool {
+        switch error {
+        case .closedEarly, .timedOut: return true
+        case .status(let code): return code == 408 || code >= 500
+        default: return false
+        }
+    }
+
+    private static func mapError(_ error: RangeConnection.Failure, url: URL) -> Error {
+        switch error {
+        case .notPartial: EnhancedPlayerError.rangeRequestsUnsupported(url)
+        case .status(let status): EnhancedPlayerError.http(status: status, url: url)
+        case .throttled(let status, _): EnhancedPlayerError.http(status: status, url: url)
+        case .cancelled: EnhancedPlayerError.cancelled
+        default: EnhancedPlayerError.network(String(describing: error))
+        }
     }
 }

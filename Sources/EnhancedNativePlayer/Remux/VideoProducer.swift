@@ -12,6 +12,8 @@ struct VideoProducer: SegmentProducer {
     var pgs: PGSFrameStore?
     /// Takes the Matroska text subtitle cues in the stretch a run reads.
     var textSubtitles: CollectedTextCues?
+    /// Passively receives copied keyframes for on-the-fly trickplay without extra I/O.
+    var trickplay: (any IFrameRendition)?
 
     func produce(_ run: RemuxRun) throws {
         let media = context.media
@@ -79,6 +81,10 @@ struct VideoProducer: SegmentProducer {
                 }
             }
             let copy = packet.clone()
+            if packet.isKeyframe, ts != FF.noPTS, let trickplay, trickplay.wantsHarvest(keyframeTimestamp: ts),
+               let data = packet.pointer.pointee.data, packet.pointer.pointee.size > 0 {
+                trickplay.harvest(keyframeTimestamp: ts, packetData: Data(bytes: data, count: Int(packet.pointer.pointee.size)))
+            }
             if let rewriter { try copy.rewrite(with: rewriter) }
             if let assigner {
                 for (assigned, segment) in assigner.push(copy, segment: current) {

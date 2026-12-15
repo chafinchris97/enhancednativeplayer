@@ -105,6 +105,12 @@ enum MotionJPEGFragments {
     /// One `moof`+`mdat` holding `jpeg` as a sync sample that starts at `start` and lasts
     /// `duration`, both in `timescale` units.
     static func fragment(jpeg: Data, sequence: UInt32, start: UInt64, duration: UInt32) -> Data {
+        singleSampleFragment(payload: jpeg, trackID: trackID, sequence: sequence, start: start, duration: duration)
+    }
+
+    /// One `moof`+`mdat` holding any single compressed sync sample (`mjpg`, `dvh1`, `hvc1`, `avc1`, …)
+    /// that starts at `start` and lasts `duration`, in the init segment's track timescale.
+    static func singleSampleFragment(payload: Data, trackID: UInt32 = 1, sequence: UInt32, start: UInt64, duration: UInt32) -> Data {
         // trun: data-offset, sample-duration, sample-size, sample-flags present.
         func moof(dataOffset: Int32) -> Data {
             var writer = BoxWriter()
@@ -117,7 +123,7 @@ enum MotionJPEGFragments {
                         b.u32(1)
                         b.u32(UInt32(bitPattern: dataOffset))
                         b.u32(duration)
-                        b.u32(UInt32(jpeg.count))
+                        b.u32(UInt32(payload.count))
                         b.u32(0x0200_0000) // depends on no other sample, sync
                     }
                 }
@@ -127,9 +133,38 @@ enum MotionJPEGFragments {
         let size = moof(dataOffset: 0).count
         var out = moof(dataOffset: Int32(size + 8))
         var mdat = BoxWriter()
-        mdat.box("mdat") { $0.bytes(jpeg) }
+        mdat.box("mdat") { $0.bytes(payload) }
         out.append(mdat.data)
         return out
+    }
+
+    /// Reads the video track's `mdhd` timescale from an fMP4 init segment (`ftyp`+`moov`).
+    static func trackTimescale(in initSegment: Data) -> UInt32? {
+        func findBox(_ type: String, in slice: Data) -> Data? {
+            var offset = slice.startIndex
+            while offset + 8 <= slice.endIndex {
+                let size = Int(readU32(slice, at: offset))
+                guard size >= 8, offset + size <= slice.endIndex else { break }
+                let boxType = String(decoding: slice[offset + 4..<offset + 8], as: UTF8.self)
+                if boxType == type { return slice[offset + 8..<offset + size] }
+                offset += size
+            }
+            return nil
+        }
+        func readU32(_ data: Data, at offset: Data.Index) -> UInt32 {
+            data[offset..<offset + 4].reduce(0) { $0 << 8 | UInt32($1) }
+        }
+        guard let moov = findBox("moov", in: initSegment),
+              let trak = findBox("trak", in: moov),
+              let mdia = findBox("mdia", in: trak),
+              let mdhd = findBox("mdhd", in: mdia),
+              !mdhd.isEmpty else { return nil }
+        let version = mdhd[mdhd.startIndex]
+        // FullBox header (4 bytes) + creation/modification (8 bytes for v0, 16 bytes for v1)
+        let timescaleOffset = version == 1 ? 20 : 12
+        guard mdhd.count >= timescaleOffset + 4 else { return nil }
+        let value = readU32(mdhd, at: mdhd.startIndex + timescaleOffset)
+        return value > 0 ? value : nil
     }
 }
 

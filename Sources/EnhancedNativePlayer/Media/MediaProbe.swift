@@ -26,8 +26,11 @@ enum MediaProbe {
         let usesDTS = formatName.contains("mov")
         var timestamps: [Int64] = []
         var positions: [Int64] = []
+        var sizes: [Int32] = []
         let count = avformat_index_get_entries_count(videoStream)
         timestamps.reserveCapacity(Int(count))
+        positions.reserveCapacity(Int(count))
+        sizes.reserveCapacity(Int(count))
         for i in 0..<count {
             guard let entry = avformat_index_get_entry(videoStream, i) else { continue }
             let flags = Int32(entry.pointee.flags)
@@ -36,6 +39,7 @@ enum MediaProbe {
             if let last = timestamps.last, ts <= last { continue }
             timestamps.append(ts)
             positions.append(entry.pointee.pos)
+            sizes.append(Int32(entry.pointee.size))
         }
         guard !timestamps.isEmpty else { throw EnhancedPlayerError.noKeyframeIndex }
 
@@ -48,6 +52,7 @@ enum MediaProbe {
         var video = try videoTrack(videoStream, index: videoIndex)
         if video.codec == .hevc, video.rendered == nil, let record = firstSample.withUnsafeBufferPointer({ HEVCConfigurationRecord.filling(video.extradata, from: $0) }) {
             video.extradata = record
+            video.sourceExtradata = record
         }
         // Only in-band SEI reaches AVPlayer, so HDR10+ carried as Matroska BlockAdditional
         // side data is not announced.
@@ -77,6 +82,7 @@ enum MediaProbe {
             keyframes: KeyframeIndex(
                 timestamps: timestamps,
                 positions: positions,
+                sizes: sizes,
                 timeBase: tb,
                 usesDecodeTimestamps: usesDTS,
                 presentationOffset: presentationOffset
@@ -149,6 +155,11 @@ enum MediaProbe {
         let rate = frameRate(stream)
         let tb = stream.timeBase
         let frameDuration = rate.isValid ? max(1, av_rescale_q(1, AVRational(num: rate.den, den: rate.num), tb.av)) : 1
+        let streamAspect = Rational(stream.pointee.sample_aspect_ratio)
+        let codecAspect = Rational(par.pointee.sample_aspect_ratio)
+        let sampleAspect = streamAspect.isValid ? streamAspect : codecAspect.isValid ? codecAspect : Rational(num: 1, den: 1)
+        let color = colorDescription(par)
+        let extradata = par.extradataBytes
 
         return VideoTrack(
             streamIndex: index,
@@ -162,10 +173,17 @@ enum MediaProbe {
             bitRate: bitRate(stream),
             range: range,
             dolbyVision: dolbyVision,
-            extradata: par.extradataBytes,
+            extradata: extradata,
             profile: par.pointee.profile,
             level: par.pointee.level,
-            hdrMetadata: range == .sdr ? nil : HDRStaticMetadata(par)
+            hdrMetadata: range == .sdr ? nil : HDRStaticMetadata(par),
+            sampleAspect: sampleAspect,
+            colorPrimaries: Int32(color.primaries.rawValue),
+            colorTransfer: Int32(color.transfer.rawValue),
+            colorSpace: Int32(color.space.rawValue),
+            colorRange: Int32(color.range.rawValue),
+            sourceCodecID: par.pointee.codec_id.rawValue,
+            sourceExtradata: extradata
         )
     }
 
@@ -209,7 +227,14 @@ enum MediaProbe {
             extradata: placeholder.record,
             profile: placeholder.profile,
             level: placeholder.level,
-            rendered: source
+            rendered: source,
+            sampleAspect: source.sampleAspect,
+            colorPrimaries: source.colorPrimaries,
+            colorTransfer: source.colorTransfer,
+            colorSpace: source.colorSpace,
+            colorRange: source.colorRange,
+            sourceCodecID: source.codecID,
+            sourceExtradata: par.extradataBytes
         )
     }
 
@@ -318,20 +343,42 @@ enum MediaProbe {
         return ctx.pointee.profile
     }
 
-    /// The container's transfer function, or the one in the bitstream's VUI when the
-    /// container is silent (x265 output muxed without Matroska Colour elements). The
-    /// HEVC decoder exports VUI colour info while parsing hvcC at open, no frame needed.
-    private static func transferCharacteristics(_ par: UnsafeMutablePointer<AVCodecParameters>) -> AVColorTransferCharacteristic {
-        let declared = par.pointee.color_trc
-        guard declared == AVCOL_TRC_UNSPECIFIED || declared == AVCOL_TRC_RESERVED0 || declared == AVCOL_TRC_RESERVED,
+    /// The container's colour description, filling any unspecified fields from the bitstream's VUI
+    /// (e.g. x265 output muxed without Matroska Colour elements). Opening the HEVC/H.264 decoder
+    /// parses the parameter sets in `extradata` without decoding a frame.
+    private static func colorDescription(_ par: UnsafeMutablePointer<AVCodecParameters>) -> (
+        primaries: AVColorPrimaries,
+        transfer: AVColorTransferCharacteristic,
+        space: AVColorSpace,
+        range: AVColorRange
+    ) {
+        var primaries = par.pointee.color_primaries
+        var transfer = par.pointee.color_trc
+        var space = par.pointee.color_space
+        var range = par.pointee.color_range
+        let needsPrimaries = primaries == AVCOL_PRI_UNSPECIFIED || primaries == AVCOL_PRI_RESERVED0 || primaries == AVCOL_PRI_RESERVED
+        let needsTransfer = transfer == AVCOL_TRC_UNSPECIFIED || transfer == AVCOL_TRC_RESERVED0 || transfer == AVCOL_TRC_RESERVED
+        let needsSpace = space == AVCOL_SPC_UNSPECIFIED || space == AVCOL_SPC_RESERVED
+        let needsRange = range == AVCOL_RANGE_UNSPECIFIED
+        guard (needsPrimaries || needsTransfer || needsSpace || needsRange),
               par.pointee.extradata_size > 0,
-              let decoder = avcodec_find_decoder(par.pointee.codec_id) else { return declared }
+              let decoder = avcodec_find_decoder(par.pointee.codec_id) else {
+            return (primaries, transfer, space, range)
+        }
         var ctx = avcodec_alloc_context3(decoder)
         defer { avcodec_free_context(&ctx) }
-        guard let ctx, avcodec_parameters_to_context(ctx, par) >= 0 else { return declared }
+        guard let ctx, avcodec_parameters_to_context(ctx, par) >= 0 else { return (primaries, transfer, space, range) }
         ctx.pointee.thread_count = 1
-        guard avcodec_open2(ctx, decoder, nil) >= 0 else { return declared }
-        return ctx.pointee.color_trc
+        guard avcodec_open2(ctx, decoder, nil) >= 0 else { return (primaries, transfer, space, range) }
+        if needsPrimaries { primaries = ctx.pointee.color_primaries }
+        if needsTransfer { transfer = ctx.pointee.color_trc }
+        if needsSpace { space = ctx.pointee.colorspace }
+        if needsRange { range = ctx.pointee.color_range }
+        return (primaries, transfer, space, range)
+    }
+
+    private static func transferCharacteristics(_ par: UnsafeMutablePointer<AVCodecParameters>) -> AVColorTransferCharacteristic {
+        colorDescription(par).transfer
     }
 
     private static func bitRate(_ stream: UnsafeMutablePointer<AVStream>) -> Int64? {
