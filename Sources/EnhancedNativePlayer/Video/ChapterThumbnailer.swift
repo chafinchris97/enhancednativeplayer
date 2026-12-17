@@ -117,7 +117,7 @@ final class ChapterThumbnailer {
 
             var best: (buffer: CVPixelBuffer, brightness: Double)?
             for index in candidates {
-                if token.isCancelled { return nil }
+                if token.isCancelled || file.isThrottled { return nil }
                 guard let decoded = decodeKeyframe(index) else { continue }
                 if best == nil || decoded.brightness > best!.brightness {
                     best = decoded
@@ -171,6 +171,7 @@ final class ChapterThumbnailer {
             }
             guard found else { return nil }
         } catch {
+            self.demuxer = nil
             if !token.isCancelled { logger.debug("Chapter picture: keyframe \(index) not read: \(error)") }
             return nil
         }

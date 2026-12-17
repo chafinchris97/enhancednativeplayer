@@ -153,6 +153,9 @@ enum FFmpegLog {
         }
         // Expected for zlib-compressed PGS and ASS tracks, which the engine inflates itself.
         let expected = text.contains("Unsupported encoding type")
-        throttle.log(logger, expected ? .debug : swiftLevel, key: text.filter { !$0.isNumber }) { text }
+        let throttleKey = text
+            .replacingOccurrences(of: #"0x[0-9a-fA-F]+"#, with: "0x", options: .regularExpression)
+            .filter { !$0.isNumber }
+        throttle.log(logger, expected ? .debug : swiftLevel, key: throttleKey) { text }
     }
 }

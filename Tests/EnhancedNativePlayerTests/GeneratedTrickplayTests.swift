@@ -592,6 +592,74 @@ struct GeneratedTrickplayTests {
         #expect(fallbackScheduler.nearestCachedPayload(toSlot: 15) == Data(repeating: 10, count: 8))
     }
 
+    @Test func schedulerSkipsPrefetchWhenThrottledAndKeepsPrefetchWhenWorkerIsFree() async throws {
+        let token = CancellationToken()
+        let produced = Mutex<[Int]>([])
+        let throttledScheduler = SlotPayloadScheduler(
+            slotCount: 10,
+            maxCacheBytes: 1024,
+            maxWorkers: 2,
+            token: token,
+            shouldPrefetch: { false },
+            shouldPrewarm: { false },
+            makeWorker: {
+                SlotPayloadScheduler.WorkerContext(
+                    produce: { slot, _ in
+                        produced.withLock { $0.append(slot) }
+                        return Data(repeating: UInt8(slot), count: 8)
+                    },
+                    close: {}
+                )
+            }
+        )
+        defer { throttledScheduler.stop() }
+
+        let data3 = try await throttledScheduler.payload(forSlot: 3)
+        #expect(data3 == Data(repeating: 3, count: 8))
+        try await Task.sleep(for: .milliseconds(80))
+        // When throttled, only the explicitly demanded slot is fetched — zero speculative prefetches.
+        #expect(produced.withLock { $0 } == [3])
+
+        // With 2 workers and 1 in-flight prefetch, a demand uses the free worker without cancelling the prefetch.
+        let prefetchStarted = Mutex(false)
+        let prefetchCancelled = Mutex(false)
+        let twoWorkerScheduler = SlotPayloadScheduler(
+            slotCount: 20,
+            maxCacheBytes: 1024,
+            maxWorkers: 2,
+            token: token,
+            makeWorker: {
+                SlotPayloadScheduler.WorkerContext(
+                    produce: { slot, jobToken in
+                        if slot == 1 {
+                            prefetchStarted.withLock { $0 = true }
+                            for _ in 0..<40 {
+                                if jobToken.isCancelled {
+                                    prefetchCancelled.withLock { $0 = true }
+                                    throw EnhancedPlayerError.cancelled
+                                }
+                                Thread.sleep(forTimeInterval: 0.005)
+                            }
+                        }
+                        return Data(repeating: UInt8(slot), count: 8)
+                    },
+                    close: {}
+                )
+            }
+        )
+        defer { twoWorkerScheduler.stop() }
+
+        _ = try await twoWorkerScheduler.payload(forSlot: 0)
+        for _ in 0..<100 where !prefetchStarted.withLock({ $0 }) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(prefetchStarted.withLock { $0 })
+        // Jump far away while only 1 worker is busy on prefetch slot 1: the second worker handles slot 15.
+        let data15 = try await twoWorkerScheduler.payload(forSlot: 15)
+        #expect(data15 == Data(repeating: 15, count: 8))
+        #expect(!prefetchCancelled.withLock { $0 })
+    }
+
     @Test func trackTimescaleReadsV0AndV1Mdhd() {
         let initSeg = MotionJPEGFragments.initSegment(width: 320, height: 180)
         #expect(MotionJPEGFragments.trackTimescale(in: initSeg) == MotionJPEGFragments.timescale)

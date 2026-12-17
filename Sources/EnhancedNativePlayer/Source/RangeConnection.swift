@@ -29,6 +29,7 @@ final class RangeConnection: @unchecked Sendable {
         case tooManyRedirects
         case unsupportedURL
         case cancelled
+        case connection(target: String, redirects: Int, underlying: String)
 
         var description: String {
             switch self {
@@ -42,6 +43,8 @@ final class RangeConnection: @unchecked Sendable {
             case .tooManyRedirects: "more than \(RangeConnection.maxRedirects) redirects"
             case .unsupportedURL: "only http and https URLs can be read"
             case .cancelled: "cancelled"
+            case .connection(let target, let redirects, let underlying):
+                "\(target)\(redirects > 0 ? " (after \(redirects) redirect\(redirects == 1 ? "" : "s"))" : ""): \(underlying)"
             }
         }
     }
@@ -66,6 +69,7 @@ final class RangeConnection: @unchecked Sendable {
     private var serverKeepsAlive = false
     /// The response was read to its end and the socket is free for the next request.
     private var idle = false
+    private let initialOrigin: Endpoint?
     private var url: URL
     private var redirects = 0
     private var connection: NWConnection?
@@ -83,6 +87,7 @@ final class RangeConnection: @unchecked Sendable {
 
     init(url: URL, headers: [String: String], offset: Int64, end: Int64? = nil, reusing previous: RangeConnection? = nil, timeout: TimeInterval = RangeConnection.timeout, queue: DispatchQueue) {
         self.url = url
+        self.initialOrigin = Self.endpoint(for: url)
         self.headers = headers
         self.offset = offset
         self.end = end
@@ -132,11 +137,34 @@ final class RangeConnection: @unchecked Sendable {
         let secure: Bool
     }
 
-    private func endpoint() -> Endpoint? {
+    private static func endpoint(for url: URL) -> Endpoint? {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = url.host, !host.isEmpty else { return nil }
         let secure = scheme == "https"
         return Endpoint(host: host, port: url.port ?? (secure ? 443 : 80), secure: secure)
+    }
+
+    private func endpoint() -> Endpoint? {
+        Self.endpoint(for: url)
+    }
+
+    /// Host/port and resolved peer IP (never path, query, or headers) for network error diagnostics.
+    private func diagnosticTarget(connection: NWConnection?) -> String {
+        let base: String
+        if let ep = endpoint() {
+            base = "\(ep.secure ? "https" : "http")://\(ep.host):\(ep.port)"
+        } else {
+            base = url.host ?? "unknown"
+        }
+        if let peer = connection?.currentPath?.remoteEndpoint {
+            return "\(base) [\(peer)]"
+        }
+        return base
+    }
+
+    private func failNetwork(_ error: Error, on connection: NWConnection?) {
+        if error is Failure { return fail(error) }
+        fail(Failure.connection(target: diagnosticTarget(connection: connection), redirects: redirects, underlying: String(describing: error)))
     }
 
     /// Whether every byte of the response has arrived and the socket can carry another request,
@@ -167,7 +195,13 @@ final class RangeConnection: @unchecked Sendable {
             connection = socket
             socket.stateUpdateHandler = { [weak self, weak socket] state in
                 guard let self, let socket, socket === self.connection else { return }
-                if case .failed(let error) = state { self.fail(error) }
+                if case .failed(let error) = state {
+                    if self.reused, self.buffer.isEmpty, self.onHead != nil {
+                        self.reconnectFresh()
+                    } else {
+                        self.failNetwork(error, on: socket)
+                    }
+                }
             }
             armTimer()
             return send(on: socket, host: host, port: port, secure: secure)
@@ -186,7 +220,7 @@ final class RangeConnection: @unchecked Sendable {
                 self.send(on: connection, host: host, port: port, secure: secure)
             case .waiting(let error), .failed(let error):
                 // Waiting means there's no route right now; the reader's retry covers that.
-                self.fail(error)
+                self.failNetwork(error, on: connection)
             default:
                 break
             }
@@ -204,7 +238,11 @@ final class RangeConnection: @unchecked Sendable {
         if port != (secure ? 443 : 80) { hostField += ":\(port)" }
 
         var lines = ["GET \(target) HTTP/1.1", "Host: \(hostField)"]
-        let reserved: Set<String> = ["host", "range", "connection", "accept-encoding", "content-length", "transfer-encoding"]
+        let crossOrigin = initialOrigin != nil && endpoint() != initialOrigin
+        var reserved: Set<String> = ["host", "range", "connection", "accept-encoding", "content-length", "transfer-encoding"]
+        if crossOrigin {
+            reserved.formUnion(["authorization", "cookie"])
+        }
         for (name, value) in headers where !reserved.contains(name.lowercased()) {
             lines.append("\(name): \(value)")
         }
@@ -217,7 +255,7 @@ final class RangeConnection: @unchecked Sendable {
         connection.send(content: request, completion: .contentProcessed { [weak self, weak connection] error in
             guard let self, let connection, connection === self.connection, let error else { return }
             if self.reused, self.buffer.isEmpty { return self.reconnectFresh() }
-            self.fail(error)
+            self.failNetwork(error, on: connection)
         })
         receiveHead(on: connection)
     }
@@ -236,7 +274,7 @@ final class RangeConnection: @unchecked Sendable {
                 self.peerClosed = isComplete
                 self.parse(head: head)
             } else if let error {
-                self.fail(error)
+                self.failNetwork(error, on: connection)
             } else if isComplete {
                 self.fail(Failure.closedEarly)
             } else if self.buffer.count > Self.maxHeadBytes {
@@ -364,7 +402,7 @@ final class RangeConnection: @unchecked Sendable {
             guard let self, let connection, connection === self.connection else { return }
             if let data { self.buffer.append(data) }
             if isComplete { self.peerClosed = true }
-            if let error, self.buffer.isEmpty { return self.fail(error) }
+            if let error, self.buffer.isEmpty { return self.failNetwork(error, on: connection) }
             self.pump()
         }
     }

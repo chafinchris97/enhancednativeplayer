@@ -234,6 +234,36 @@ struct SourceConnectionTests {
         #expect(server.requests == before)
     }
 
+    @Test func openRetriesTransientServerFailure() async throws {
+        let server = try await KeepAliveServer(file: file) { request, _ in
+            request == 0 ? .throttle(retryAfter: "0") : .serve
+        }
+        defer { server.stop() }
+        let remote = try await openFile(server)
+        defer { remote.close() }
+        #expect(remote.length == Int64(file.count))
+        #expect(server.requests >= 2)
+    }
+
+    @Test func smallRangeThrottleWithoutRetryAfterEnforcesCooldownAndLimitsConcurrency() async throws {
+        let server = try await KeepAliveServer(file: file) { request, range in
+            range.end != nil && request == 1 ? .throttleNoRetryAfter : .serve
+        }
+        defer { server.stop() }
+        let remote = try await openFile(server)
+        defer { remote.close() }
+
+        let fetcher = remote.makeSmallRangeFetcher()
+        defer { fetcher.close() }
+        let start = ContinuousClock.now
+        let offset = Int64(100 * blockSize)
+        let data = try fetcher.read(offset: offset, end: offset + 4096, token: CancellationToken())
+        #expect(data == file[Int(offset)..<Int(offset + 4096)])
+        #expect(remote.isThrottled)
+        // Default 2 s cooldown applies even when 429 omits Retry-After.
+        #expect(ContinuousClock.now - start >= .seconds(1))
+    }
+
     // MARK: - Helpers
 
     private let blockSize = 64 << 10
@@ -265,6 +295,7 @@ final class KeepAliveServer: @unchecked Sendable {
         /// Serve, then close the connection without saying so.
         case serveThenClose
         case throttle(retryAfter: String)
+        case throttleNoRetryAfter
         /// Send the head and a few bytes, then nothing.
         case trickle
     }
@@ -365,6 +396,9 @@ final class KeepAliveServer: @unchecked Sendable {
             connection.send(content: ok + body, completion: .contentProcessed { _ in connection.cancel() })
         case .throttle(let retryAfter):
             let refusal = Data("HTTP/1.1 429 Too Many Requests\r\nRetry-After: \(retryAfter)\r\nContent-Length: 0\r\n\r\n".utf8)
+            connection.send(content: refusal, completion: .contentProcessed { _ in next() })
+        case .throttleNoRetryAfter:
+            let refusal = Data("HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n".utf8)
             connection.send(content: refusal, completion: .contentProcessed { _ in next() })
         case .trickle:
             connection.send(content: ok + body.prefix(100), completion: .contentProcessed { _ in })

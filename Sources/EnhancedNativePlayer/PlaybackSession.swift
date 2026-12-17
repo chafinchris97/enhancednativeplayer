@@ -370,9 +370,9 @@ final class EnhancedPlaybackSession: Sendable {
         return try RenderedVideoDecoder(file: context.file, media: context.media, originTicks: context.originTicks, trickplay: core.playlists.trickplay, token: token, logger: logger.category(.video))
     }
 
-    /// Chapter pictures made at once. Each worker has its own reader, connection and decoder:
-    /// a picture is mostly a wait on the network for one keyframe, then a decode on one core.
-    static let chapterPictureWorkers = 4
+    /// Chapter pictures made at once. Kept at 1 kept-alive socket so startup doesn't burst
+    /// extra parallel connections alongside playback on connection-limited CDNs.
+    static let chapterPictureWorkers = 1
 
     /// A JPEG of the video at each chapter's start, keyed by the chapter's start (file timeline),
     /// for chapters that have no picture of their own. Makes `chapterPictureWorkers` at once on
@@ -388,7 +388,7 @@ final class EnhancedPlaybackSession: Sendable {
                 let sharedDecoder = self.core.thumbnailDecoder
                 DispatchQueue.concurrentPerform(iterations: min(Self.chapterPictureWorkers, chapters.count)) { _ in
                     guard let thumbnailer = ChapterThumbnailer(file: context.file, media: context.media, sharedDecoder: sharedDecoder, token: token, logger: logger) else { return }
-                    while !token.isCancelled {
+                    while !token.isCancelled, !context.file.isThrottled {
                         let index = state.withLock { state in
                             defer { state.next += 1 }
                             return state.next
@@ -458,9 +458,16 @@ final class EnhancedPlaybackSession: Sendable {
         await server.rebind()
     }
 
+    /// Cancels all remote network work immediately without blocking on disk or server cleanup,
+    /// so re-opening the same item right after teardown never collides with old connections.
+    func cancelConnections() {
+        core.cancelConnections()
+    }
+
     /// Stops the server and the remux, and deletes every segment and cached block.
     func stop() async {
-        // First: the server waits for responses, and those wait for segments.
+        // First: cancel remote connections and stop pipelines so in-flight HTTP handlers unblock.
+        core.cancelConnections()
         core.stopSegments()
         await server.stop()
         core.shutdown()
@@ -755,9 +762,14 @@ final class PlaybackSessionCore: Sendable {
         audio.stop()
     }
 
-    func shutdown() {
+    func cancelConnections() {
         context.token.cancel()
         playlists.trickplay?.stop()
+        context.file.closeConnections()
+    }
+
+    func shutdown() {
+        cancelConnections()
         thumbnailDecoder?.stop()
         stopSegments()
         context.file.close()

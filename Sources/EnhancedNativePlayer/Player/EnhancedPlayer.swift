@@ -199,6 +199,7 @@ public final class EnhancedPlayer {
     deinit {
         // The view normally ends the session; this is the backstop.
         if let session = sessionForCleanup.withLock({ $0 }) {
+            session.cancelConnections()
             Task { await session.stop() }
         }
     }
@@ -451,7 +452,7 @@ public final class EnhancedPlayer {
         guard let session else { return }
         let artworks = Set(chapters.compactMap(\.artwork))
         artworks.forEach(loadArtwork)
-        makeChapterPictures(session: session)
+        if item.status == .readyToPlay { makeChapterPictures(session: session) }
         // Titles go up at once; images together once they have all arrived, not one by one.
         // While pictures are being made from the video, the list waits for them, so it never
         // shows without them.
@@ -633,11 +634,6 @@ public final class EnhancedPlayer {
             startSelection.subtitle = nil
         }
         session.setStartSelection(startSelection)
-        #if os(tvOS)
-        // Made while the display switches and the first segments are prepared, so the chapter
-        // list has its pictures by the time it can be opened.
-        makeChapterPictures(session: session)
-        #endif
         audioSelection = session.defaultAudioIndex(startSelection).map { session.audioTracks[$0] }
         subtitleSelection = session.defaultSubtitleIndex(startSelection).map { session.subtitleTracks[$0] }
         answerWaiters()
@@ -694,6 +690,7 @@ public final class EnhancedPlayer {
         }
         resetDisplay()
         if let session {
+            session.cancelConnections()
             Task { await session.stop() }
         }
         session = nil
@@ -930,6 +927,9 @@ public final class EnhancedPlayer {
                     self.forcedSubtitles?.itemIsReady(item)
                     // The start position held for the SDR fallback; from here on, time moves.
                     if self.isReady { self.startPosition = nil }
+                    #if os(tvOS)
+                    self.makeChapterPictures(session: session)
+                    #endif
                 case .failed:
                     // Its server was suspended with the app: the return reloads it.
                     if self.recovering { return }

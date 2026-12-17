@@ -90,6 +90,16 @@ final class RemoteFile: @unchecked Sendable {
     var trickleFloor = 2 << 20
     /// The longest `Retry-After` waited for; a longer one is retried after this.
     private static let maxRetryAfter: TimeInterval = 60
+    /// Minimum cooldown after a 429/503 response that carries no `Retry-After` header.
+    private static let defaultThrottleCooldown: TimeInterval = 2
+    /// How long small-range thumbnail/chapter reads stay paused after a `Connection refused`
+    /// so we don't keep hammering a CDN node whose firewall has temporarily blocked the client.
+    private static let connectionRefusedSmallRangePause: Duration = .seconds(30)
+    /// Minimum spacing between uncached small-range network requests so rapid scrubbing on a
+    /// kept-alive socket never bursts a CDN's per-second range-request ceiling.
+    private static let smallRangeMinInterval: Duration = .milliseconds(200)
+    /// Maximum concurrent small-range network fetches across the whole session (chapter + trickplay).
+    private static let maxSmallRangeConcurrent = 1
 
     private let condition = NSCondition()
     private var pinned: [Int: Data] = [:]
@@ -108,6 +118,14 @@ final class RemoteFile: @unchecked Sendable {
     private var connectionLimit: Int?
     /// No connection opens before this, after the server asked to wait.
     private var holdUntil: ContinuousClock.Instant?
+    /// Small-range reads (trickplay/chapters) skip the network until this passes after a hard refusal.
+    private var smallRangePausedUntil: ContinuousClock.Instant?
+    /// When the last uncached small-range network request started, for gentle pacing.
+    private var lastSmallRangeStart: ContinuousClock.Instant?
+    /// Active network requests currently in flight across all `SmallRangeFetcher` instances.
+    private var activeSmallRangeFetches = 0
+    /// Callbacks to close idle keep-alive sockets owned by `SmallRangeFetcher` instances on throttle/close.
+    private var smallRangeIdleClosers: [UUID: @Sendable () -> Void] = [:]
 
     /// One connection and where it reads. Guarded by `condition`.
     fileprivate final class Fetch: @unchecked Sendable {
@@ -195,26 +213,60 @@ final class RemoteFile: @unchecked Sendable {
     var blockCount: Int { Int((length + Int64(blockSize) - 1) / Int64(blockSize)) }
 
     /// Opens a connection at the start of the file, which also yields its length.
+    /// Retries transient connection errors briefly so re-opening right after a prior session
+    /// or a brief upstream hiccup succeeds without failing playback start.
     static func open(url: URL, headers: [String: String], directory: URL, blockSize: Int = 1 << 20, diskBudget: Int64, logger: Logger) async throws -> RemoteFile {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let queue = DispatchQueue(label: "ENP.source")
-        let connection = RangeConnection(url: url, headers: headers, offset: 0, queue: queue)
-        let head: RangeConnection.Head
-        do {
-            head = try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    connection.start { continuation.resume(with: $0) }
+        let retryDelays: [TimeInterval] = [0.3, 0.8, 1.5]
+        var attempt = 0
+        while true {
+            let connection = RangeConnection(url: url, headers: headers, offset: 0, queue: queue)
+            do {
+                let head: RangeConnection.Head = try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { continuation in
+                        connection.start { continuation.resume(with: $0) }
+                    }
+                } onCancel: {
+                    connection.cancel()
                 }
-            } onCancel: {
+                let file = RemoteFile(url: url, length: head.total, blockSize: blockSize, headers: headers, directory: directory, diskBudget: diskBudget, queue: queue, logger: logger)
+                file.adopt(connection, answeredAt: head.url)
+                return file
+            } catch {
                 connection.cancel()
+                let maxAttempts = Self.isConnectionRefused(error) ? 1 : retryDelays.count
+                if Task.isCancelled || !Self.isTransientOpenError(error) || attempt >= maxAttempts {
+                    throw Self.playerError(error, url: url)
+                }
+                var delay = Self.isConnectionRefused(error) ? 0.5 : retryDelays[attempt]
+                if case RangeConnection.Failure.throttled(_, let retryAfter) = error, let retryAfter {
+                    delay = max(delay, min(retryAfter, 5))
+                }
+                attempt += 1
+                logger.warning("Source open attempt \(attempt) failed (\(error)), retrying in \(delay) s")
+                try await Task.sleep(for: .milliseconds(Int((delay * 1000).rounded())))
             }
-        } catch {
-            connection.cancel()
-            throw Self.playerError(error, url: url)
         }
-        let file = RemoteFile(url: url, length: head.total, blockSize: blockSize, headers: headers, directory: directory, diskBudget: diskBudget, queue: queue, logger: logger)
-        file.adopt(connection, answeredAt: head.url)
-        return file
+    }
+
+    private static func isTransientOpenError(_ error: Error) -> Bool {
+        switch error {
+        case RangeConnection.Failure.status(let status):
+            return status == 408 || status >= 500
+        case RangeConnection.Failure.throttled:
+            return true
+        case RangeConnection.Failure.closedEarly, RangeConnection.Failure.timedOut, RangeConnection.Failure.connection:
+            return true
+        case RangeConnection.Failure.notPartial,
+             RangeConnection.Failure.unsupportedURL,
+             RangeConnection.Failure.tooManyRedirects,
+             RangeConnection.Failure.malformed,
+             RangeConnection.Failure.cancelled:
+            return false
+        default:
+            return true
+        }
     }
 
     private static func playerError(_ error: Error, url: URL) -> Error {
@@ -256,11 +308,17 @@ final class RemoteFile: @unchecked Sendable {
         retire(reader.fetch)
     }
 
-    /// Whether the remote server has throttled this session with 429 or 503.
+    fileprivate static func isConnectionRefused(_ error: Error) -> Bool {
+        String(describing: error).contains("Connection refused") || String(describing: error).contains("rawValue: 61")
+    }
+
+    /// Whether the remote server has throttled this session with 429/503 or refused connections.
     var isThrottled: Bool {
         condition.lock()
         defer { condition.unlock() }
-        return connectionLimit != nil || holdUntil != nil
+        let now = ContinuousClock.now
+        if let paused = smallRangePausedUntil, now < paused { return true }
+        return connectionLimit != nil || (holdUntil.map { now < $0 } ?? false)
     }
 
     /// A lightweight, cache-first small-range fetcher for random-access reads such as trickplay
@@ -268,7 +326,110 @@ final class RemoteFile: @unchecked Sendable {
     /// keep-alive range request for only the requested bytes without polluting the playback
     /// block cache or pinning disk blocks.
     func makeSmallRangeFetcher() -> SmallRangeFetcher {
-        SmallRangeFetcher(file: self, headers: headers)
+        SmallRangeFetcher(file: self, headers: headers, logger: logger)
+    }
+
+    fileprivate func registerSmallRangeIdleCloser(id: UUID, closeIdle: @escaping @Sendable () -> Void) {
+        condition.lock()
+        let alreadyClosed = closed
+        if !alreadyClosed { smallRangeIdleClosers[id] = closeIdle }
+        condition.unlock()
+        if alreadyClosed { closeIdle() }
+    }
+
+    fileprivate func unregisterSmallRangeIdleCloser(id: UUID) {
+        condition.lock()
+        smallRangeIdleClosers.removeValue(forKey: id)
+        condition.unlock()
+    }
+
+    /// Waits for a network slot respecting `smallRangePausedUntil`, `holdUntil`, `connectionLimit`
+    /// (giving priority to waiting playback readers), `smallRangeMinInterval`, and
+    /// `maxSmallRangeConcurrent`, then returns the current target URL and whether throttled.
+    fileprivate func acquireSmallRangeSlot(token: CancellationToken) throws -> (url: URL, throttled: Bool) {
+        condition.lock()
+        defer { condition.unlock() }
+        while true {
+            if closed || token.isCancelled { throw EnhancedPlayerError.cancelled }
+            let now = ContinuousClock.now
+            if let paused = smallRangePausedUntil {
+                if now < paused {
+                    throw EnhancedPlayerError.network("small-range reads paused after server connection refusal")
+                }
+                smallRangePausedUntil = nil
+            }
+            if let hold = holdUntil {
+                if now < hold {
+                    let remaining = hold - now
+                    let waitSeconds = min(0.05, max(0.005, Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18))
+                    _ = condition.wait(until: Date().addingTimeInterval(waitSeconds))
+                    continue
+                }
+                holdUntil = nil
+            }
+            if let lastStart = lastSmallRangeStart {
+                let nextAllowed = lastStart + Self.smallRangeMinInterval
+                if now < nextAllowed {
+                    let remaining = nextAllowed - now
+                    let waitSeconds = min(0.05, max(0.005, Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18))
+                    _ = condition.wait(until: Date().addingTimeInterval(waitSeconds))
+                    continue
+                }
+            }
+            let openFetches = fetches.filter { $0.connection != nil }
+            let playbackWaiting = fetches.contains { $0.waiters > 0 }
+            let allowed: Bool
+            if let limit = connectionLimit {
+                // Respect the server's connection limit and never steal the only slot from playback.
+                let smallRangeCap = (limit == 1 && playbackWaiting) ? 0 : 1
+                if activeSmallRangeFetches < smallRangeCap, openFetches.count + activeSmallRangeFetches >= limit,
+                   !playbackWaiting, let paused = openFetches.first(where: { $0.waiters == 0 && $0.pausedAt != nil }) {
+                    logger.debug("Source connection \(paused.name) closed for a thumbnail read at the server's limit of \(limit)")
+                    closeConnection(paused)
+                    allowed = true
+                } else {
+                    allowed = activeSmallRangeFetches < smallRangeCap && (openFetches.count + activeSmallRangeFetches) < limit
+                }
+            } else {
+                // Keep total simultaneous connections modest (<= 4 across playback + thumbnails)
+                // so debrid CDNs like TorBox don't trip per-link connection limits before even
+                // returning a 429.
+                let smallRangeCap = playbackWaiting ? 1 : Self.maxSmallRangeConcurrent
+                allowed = activeSmallRangeFetches < smallRangeCap && (openFetches.count + activeSmallRangeFetches) < 4
+            }
+            if allowed {
+                activeSmallRangeFetches += 1
+                lastSmallRangeStart = now
+                return (target, connectionLimit != nil)
+            }
+            _ = condition.wait(until: Date().addingTimeInterval(0.05))
+        }
+    }
+
+    fileprivate func noteSmallRangeConnectionRefused() {
+        let idleClosers: [@Sendable () -> Void]
+        condition.lock()
+        guard !closed else {
+            condition.unlock()
+            return
+        }
+        let until = ContinuousClock.now + Self.connectionRefusedSmallRangePause
+        let alreadyPaused = smallRangePausedUntil.map { $0 > ContinuousClock.now } ?? false
+        smallRangePausedUntil = max(smallRangePausedUntil ?? until, until)
+        idleClosers = Array(smallRangeIdleClosers.values)
+        condition.broadcast()
+        condition.unlock()
+        if !alreadyPaused {
+            logger.notice("Source refused connection; pausing thumbnail/chapter network reads for \(Self.connectionRefusedSmallRangePause.components.seconds) s")
+        }
+        for closeIdle in idleClosers { closeIdle() }
+    }
+
+    fileprivate func releaseSmallRangeSlot() {
+        condition.lock()
+        activeSmallRangeFetches = max(0, activeSmallRangeFetches - 1)
+        condition.broadcast()
+        condition.unlock()
     }
 
     /// Returns `[offset ..< end]` if every overlapping block is already in memory or on disk.
@@ -307,17 +468,6 @@ final class RemoteFile: @unchecked Sendable {
         return out.count == Int(end - offset) ? out : nil
     }
 
-    /// Current fetch target URL and any active server throttle deadline.
-    fileprivate func smallRangeTarget(token: CancellationToken) throws -> (url: URL, holdUntil: ContinuousClock.Instant?, throttled: Bool) {
-        condition.lock()
-        defer { condition.unlock() }
-        if closed || token.isCancelled { throw EnhancedPlayerError.cancelled }
-        if let holdUntil, ContinuousClock.now >= holdUntil {
-            self.holdUntil = nil
-        }
-        return (target, holdUntil, connectionLimit != nil)
-    }
-
     fileprivate func smallRangeNoteAnswered(_ answered: URL) {
         condition.lock()
         defer { condition.unlock() }
@@ -325,20 +475,26 @@ final class RemoteFile: @unchecked Sendable {
         noteAnswered(answered)
     }
 
-    fileprivate func smallRangeResetRedirectIfMatching(_ failedURL: URL) -> URL? {
+    fileprivate func smallRangeResetRedirectIfMatching(_ failedURL: URL, reason: String = "answered 4xx") -> URL? {
         condition.lock()
         defer { condition.unlock() }
         guard !closed, target == failedURL, target != url else { return nil }
-        logger.notice("Source redirect target answered 4xx; going back to the file's URL")
+        logger.notice("Source redirect target \(reason); going back to the file's URL")
         target = url
         return url
     }
 
     fileprivate func smallRangeNoteThrottled(status: Int, retryAfter: TimeInterval?) {
+        let idleClosers: [@Sendable () -> Void]
         condition.lock()
-        defer { condition.unlock() }
-        guard !closed else { return }
-        noteThrottled(status: status, retryAfter: retryAfter)
+        if closed {
+            condition.unlock()
+            return
+        }
+        idleClosers = noteThrottledLocked(status: status, retryAfter: retryAfter, alreadyCounted: true)
+        condition.broadcast()
+        condition.unlock()
+        for closeIdle in idleClosers { closeIdle() }
     }
 
     /// Returns block `index`, fetching it if needed. Blocks the calling thread.
@@ -432,11 +588,23 @@ final class RemoteFile: @unchecked Sendable {
         return String(format: "%.1f ms", Double(seconds) * 1000 + Double(attoseconds) / 1e15)
     }
 
-    func close() {
+    /// Cancels every open and idle network connection immediately without waiting on disk cleanup.
+    func closeConnections() {
+        let idleClosers: [@Sendable () -> Void]
         condition.lock()
         closed = true
         fetches.forEach(retire)
         fetches.removeAll()
+        idleClosers = Array(smallRangeIdleClosers.values)
+        smallRangeIdleClosers.removeAll()
+        condition.broadcast()
+        condition.unlock()
+        for closeIdle in idleClosers { closeIdle() }
+    }
+
+    func close() {
+        closeConnections()
+        condition.lock()
         pinned.removeAll()
         pinnedDisk.removeAll()
         memory.removeAll()
@@ -634,7 +802,7 @@ final class RemoteFile: @unchecked Sendable {
         }
         guard let limit = connectionLimit else { return true }
         let open = fetches.filter { $0 !== fetch && $0.connection != nil }
-        if open.count < limit { return true }
+        if open.count + activeSmallRangeFetches < limit { return true }
         guard fetch.waiters > 0, let spare = open.first(where: { $0.waiters == 0 }) else { return false }
         logger.debug("Source connection \(spare.name) closed for \(fetch.name), which a reader waits on, at the server's limit of \(limit)")
         closeConnection(spare)
@@ -663,6 +831,7 @@ final class RemoteFile: @unchecked Sendable {
     }
 
     private func closeConnection(_ fetch: Fetch) {
+        let hadConnection = fetch.connection != nil
         fetch.connection?.cancel()
         fetch.connection = nil
         fetch.generation += 1
@@ -672,6 +841,7 @@ final class RemoteFile: @unchecked Sendable {
         fetch.pausedAt = nil
         fetch.partial = Data()
         fetch.windowStart = nil
+        if hadConnection { condition.broadcast() }
     }
 
     /// Keeps a bounded connection whose response was read to its end for the next request.
@@ -839,12 +1009,19 @@ final class RemoteFile: @unchecked Sendable {
             logger.debug("Source connection \(fetch.name) at block \(fetch.position) closed (\(reason)), idle")
             return
         }
-        // Where a redirect led may stop working, as signed links expire: go back to the file's URL.
-        if case RangeConnection.Failure.status(let status) = error, (400..<500).contains(status), target != url {
-            logger.notice("Source redirect target answered HTTP \(status); going back to the file's URL")
-            target = url
-            resume(fetch)
-            return
+        // Where a redirect led may stop working, as signed links expire or an edge node drops
+        // connections: go back to the file's URL.
+        if target != url {
+            if case RangeConnection.Failure.status(let status) = error, (400..<500).contains(status) {
+                logger.notice("Source redirect target answered HTTP \(status); going back to the file's URL")
+                target = url
+                resume(fetch)
+                return
+            }
+            if fetch.attempt >= 1 {
+                logger.notice("Source redirect target failed (\(reason)); going back to the file's URL")
+                target = url
+            }
         }
         // A client error won't clear up by retrying; anything else (a slow or briefly
         // unreachable server, a timeout, a 5xx) is retried for as long as it's wanted.
@@ -861,14 +1038,24 @@ final class RemoteFile: @unchecked Sendable {
             return
         }
         var delay = min(0.5 * Double(1 << min(fetch.attempt, 4)), 8)
+        var idleClosers: [@Sendable () -> Void] = []
         if case RangeConnection.Failure.throttled(let status, let retryAfter) = error {
-            noteThrottled(status: status, retryAfter: retryAfter)
-            if let retryAfter { delay = max(delay, min(retryAfter, Self.maxRetryAfter)) }
+            idleClosers = noteThrottledLocked(status: status, retryAfter: retryAfter, alreadyCounted: false)
+            let wait = min(retryAfter ?? Self.defaultThrottleCooldown, Self.maxRetryAfter)
+            delay = max(delay, wait)
+        } else if Self.isConnectionRefused(error) {
+            let until = ContinuousClock.now + Self.connectionRefusedSmallRangePause
+            smallRangePausedUntil = max(smallRangePausedUntil ?? until, until)
+            idleClosers = Array(smallRangeIdleClosers.values)
         }
         fetch.attempt += 1
         fetch.backingOff = true
         let id = fetch.generation
         logger.warning("Source connection \(fetch.name) at block \(fetch.position) attempt \(fetch.attempt) failed (\(reason)), retrying in \(delay) s")
+        if !idleClosers.isEmpty {
+            let closers = idleClosers
+            queue.async { for closeIdle in closers { closeIdle() } }
+        }
         queue.asyncAfter(deadline: .now() + delay) { [weak self, fetch] in
             guard let self else { return }
             self.condition.lock()
@@ -879,15 +1066,15 @@ final class RemoteFile: @unchecked Sendable {
         }
     }
 
-    /// The server asked for fewer or later requests: nothing opens before its `Retry-After`,
-    /// and never more connections at once than were open when it asked, less one.
-    private func noteThrottled(status: Int, retryAfter: TimeInterval?) {
-        if let retryAfter {
-            let until = ContinuousClock.now + .milliseconds(Int(min(retryAfter, Self.maxRetryAfter) * 1000))
-            holdUntil = max(holdUntil ?? until, until)
-        }
-        // The connection it refused is closed by now; it counts as one of those it had.
-        let open = fetches.filter { $0.connection != nil }.count + 1
+    /// The server asked for fewer or later requests: nothing opens before its `Retry-After`
+    /// (or a short default cooldown when omitted), and never more connections at once than were
+    /// open when it asked, less one. Returns small-range idle-socket closers to run unlocked.
+    private func noteThrottledLocked(status: Int, retryAfter: TimeInterval?, alreadyCounted: Bool) -> [@Sendable () -> Void] {
+        let wait = min(retryAfter ?? Self.defaultThrottleCooldown, Self.maxRetryAfter)
+        let until = ContinuousClock.now + .milliseconds(Int((wait * 1000).rounded()))
+        holdUntil = max(holdUntil ?? until, until)
+        // Count every open playback/subtitle fetch plus in-flight small-range fetches.
+        let open = fetches.filter { $0.connection != nil }.count + activeSmallRangeFetches + (alreadyCounted ? 0 : 1)
         let limit = max(1, open - 1)
         if limit < connectionLimit ?? .max {
             connectionLimit = limit
@@ -897,6 +1084,7 @@ final class RemoteFile: @unchecked Sendable {
             fetch.idle?.cancel()
             fetch.idle = nil
         }
+        return Array(smallRangeIdleClosers.values)
     }
 
     // MARK: - Cache (condition locked)
@@ -1022,32 +1210,51 @@ final class RemoteCursor {
 }
 
 /// Fetches exact small byte ranges from a `RemoteFile`, checking the shared block cache first
-/// and otherwise reusing a single keep-alive HTTP socket. Not thread-safe across concurrent
-/// `read` calls on the same instance (one fetcher per worker), though `close()` is thread-safe.
+/// and otherwise reusing a single keep-alive HTTP socket. Coordinated with `RemoteFile`'s
+/// connection budget and throttle state. Not thread-safe across concurrent `read` calls on the
+/// same instance (one fetcher per worker), though `close()` is thread-safe.
 final class SmallRangeFetcher: @unchecked Sendable {
-    private static let idleCloseSeconds = 15
+    private static let idleCloseSeconds = 10
     /// Short timeout for small random-access thumbnail reads so a silently dropped keep-alive
     /// socket fails over to a fresh socket instead of freezing scrubbing for 30 s.
     private static let requestTimeout: TimeInterval = 5
 
+    private let id = UUID()
     private let file: RemoteFile
     private let headers: [String: String]
+    private let logger: Logger
+    private let errorLogThrottle = LogThrottle(interval: .seconds(5))
     private let queue = DispatchQueue(label: "ENP.source.smallRange")
     private let lock = NSLock()
     private var idle: RangeConnection?
     private var active: RangeConnection?
     private var closed = false
 
-    fileprivate init(file: RemoteFile, headers: [String: String]) {
+    fileprivate init(file: RemoteFile, headers: [String: String], logger: Logger) {
         self.file = file
         self.headers = headers
+        self.logger = logger
+        file.registerSmallRangeIdleCloser(id: id) { [weak self] in
+            self?.cancelIdle()
+        }
     }
 
-    deinit { close() }
+    deinit {
+        close()
+    }
 
     var fileLength: Int64 { file.length }
 
+    private func cancelIdle() {
+        let toCancel: RangeConnection? = lock.withLock {
+            defer { idle = nil }
+            return idle
+        }
+        toCancel?.cancel()
+    }
+
     func close() {
+        file.unregisterSmallRangeIdleCloser(id: id)
         let (toCancelActive, toCancelIdle): (RangeConnection?, RangeConnection?) = lock.withLock {
             closed = true
             defer { active = nil; idle = nil }
@@ -1070,36 +1277,90 @@ final class SmallRangeFetcher: @unchecked Sendable {
 
         var attempt = 0
         while true {
-            let (target, holdUntil, throttled) = try file.smallRangeTarget(token: token)
-            if let holdUntil {
-                while ContinuousClock.now < holdUntil {
-                    if lock.withLock({ closed }) || token.isCancelled { throw EnhancedPlayerError.cancelled }
-                    Thread.sleep(forTimeInterval: 0.05)
-                }
+            let (target, throttled) = try file.acquireSmallRangeSlot(token: token)
+            var slotReleased = false
+            func releaseSlotIfNeeded() {
+                guard !slotReleased else { return }
+                slotReleased = true
+                file.releaseSmallRangeSlot()
             }
+            defer { releaseSlotIfNeeded() }
+
             do {
                 return try fetchOnce(url: target, offset: offset, end: clampedEnd, keepIdle: !throttled, token: token)
+            } catch EnhancedPlayerError.cancelled {
+                throw EnhancedPlayerError.cancelled
             } catch let error as RangeConnection.Failure {
                 if case .cancelled = error { throw EnhancedPlayerError.cancelled }
                 if case .status(let status) = error, (400..<500).contains(status),
-                   file.smallRangeResetRedirectIfMatching(target) != nil, attempt == 0 {
+                   file.smallRangeResetRedirectIfMatching(target, reason: "answered HTTP \(status)") != nil, attempt == 0 {
+                    releaseSlotIfNeeded()
                     attempt += 1
                     continue
                 }
                 if case .throttled(let status, let retryAfter) = error {
                     file.smallRangeNoteThrottled(status: status, retryAfter: retryAfter)
-                    if attempt < 1, let wait = retryAfter, wait <= 2, !token.isCancelled, !lock.withLock({ closed }) {
+                    releaseSlotIfNeeded()
+                    if attempt < 1, (retryAfter ?? 2) <= 3, !token.isCancelled, !lock.withLock({ closed }) {
                         attempt += 1
                         continue
                     }
+                    errorLogThrottle.log(logger, .warning, key: "smallRange:\(status)") {
+                        "Small-range read at \(offset) failed: \(error)"
+                    }
                     throw EnhancedPlayerError.http(status: status, url: target)
                 }
+                releaseSlotIfNeeded()
+                if RemoteFile.isConnectionRefused(error) {
+                    file.noteSmallRangeConnectionRefused()
+                    errorLogThrottle.log(logger, .warning, key: "smallRange:refused") {
+                        "Small-range read at \(offset) failed: \(error)"
+                    }
+                    throw Self.mapError(error, url: target)
+                }
                 if attempt < 2, isTransient(error), !token.isCancelled, !lock.withLock({ closed }) {
+                    if attempt == 1 {
+                        _ = file.smallRangeResetRedirectIfMatching(target, reason: "failed (\(error))")
+                    }
                     attempt += 1
+                    try sleepInterruptible(seconds: 0.25 * Double(attempt), token: token)
                     continue
                 }
+                errorLogThrottle.log(logger, .warning, key: "smallRange:failure") {
+                    "Small-range read at \(offset) failed: \(error)"
+                }
                 throw Self.mapError(error, url: target)
+            } catch {
+                releaseSlotIfNeeded()
+                if lock.withLock({ closed }) || token.isCancelled { throw EnhancedPlayerError.cancelled }
+                if RemoteFile.isConnectionRefused(error) {
+                    file.noteSmallRangeConnectionRefused()
+                    errorLogThrottle.log(logger, .warning, key: "smallRange:refused") {
+                        "Small-range read at \(offset) failed: \(error)"
+                    }
+                    throw EnhancedPlayerError.network(String(describing: error))
+                }
+                if attempt < 2 {
+                    if attempt == 1 {
+                        _ = file.smallRangeResetRedirectIfMatching(target, reason: "failed (\(error))")
+                    }
+                    attempt += 1
+                    try sleepInterruptible(seconds: 0.25 * Double(attempt), token: token)
+                    continue
+                }
+                errorLogThrottle.log(logger, .warning, key: "smallRange:network") {
+                    "Small-range read at \(offset) failed: \(error)"
+                }
+                throw EnhancedPlayerError.network(String(describing: error))
             }
+        }
+    }
+
+    private func sleepInterruptible(seconds: TimeInterval, token: CancellationToken) throws {
+        let deadline = ContinuousClock.now + .milliseconds(Int((seconds * 1000).rounded()))
+        while ContinuousClock.now < deadline {
+            if lock.withLock({ closed }) || token.isCancelled { throw EnhancedPlayerError.cancelled }
+            Thread.sleep(forTimeInterval: 0.05)
         }
     }
 
@@ -1208,7 +1469,7 @@ final class SmallRangeFetcher: @unchecked Sendable {
 
     private func isTransient(_ error: RangeConnection.Failure) -> Bool {
         switch error {
-        case .closedEarly, .timedOut: return true
+        case .closedEarly, .timedOut, .connection: return true
         case .status(let code): return code == 408 || code >= 500
         default: return false
         }

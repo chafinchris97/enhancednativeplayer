@@ -150,12 +150,13 @@ final class GeneratedTrickplayRendition: IFrameRendition, Sendable {
     static let maxHeight = 180
     /// Upper bound on in-memory cached JPEGs for the session (~1,000–2,000 stills).
     static let maxCacheBytes = 16 << 20
-    /// Parallel network fetch workers sharing one serialized `SharedThumbnailDecoder`.
-    static let maxWorkers = 4
+    /// Single network fetch worker on one persistent keep-alive socket so scrubbing never
+    /// bursts parallel connections or trips strict CDN rate limits (e.g. TorBox).
+    static let maxWorkers = 1
     /// Maximum evenly-spaced coarse anchor thumbnails gently pre-warmed while playback is idle.
     static let coarseAnchorCount = 24
     /// Delay after `iframe.m3u8` before starting gentle coarse pre-warming so startup/chapters run first.
-    static let prewarmDelaySeconds: Double = 3
+    static let prewarmDelaySeconds: Double = 5
 
     let width: Int
     let height: Int
@@ -237,22 +238,9 @@ final class GeneratedTrickplayRendition: IFrameRendition, Sendable {
 
     func initSegmentData() async throws -> Data { initSegment }
 
-    /// Schedules a gentle single-worker coarse anchor pre-warm (up to ~24 evenly-spaced slots,
-    /// nearest the starting position first) after startup settles, yielding immediately to scrubbing
-    /// and stopping if the server throttles.
-    func prefetch(fromPlaylistSeconds seconds: Double) {
-        let anchors = coarseAnchorOrder(fromPlaylistSeconds: seconds)
-        guard !anchors.isEmpty else { return }
-        let store = store
-        prewarmTask.withLock { task in
-            guard task == nil else { return }
-            task = Task(priority: .utility) {
-                try? await Task.sleep(for: .seconds(Self.prewarmDelaySeconds))
-                guard !Task.isCancelled else { return }
-                store.schedulePrewarm(anchors)
-            }
-        }
-    }
+    /// No-op: avoid unsolicited background range scans across the file that can trip CDN
+    /// burst/rate limits; thumbnails populate via passive playback harvesting and on-demand scrubbing.
+    func prefetch(fromPlaylistSeconds seconds: Double) {}
 
     func stop() {
         prewarmTask.withLock { $0?.cancel(); $0 = nil }
@@ -325,7 +313,7 @@ final class GeneratedTrickplayRendition: IFrameRendition, Sendable {
 /// server memory stays minimal, and is omitted from `master_sdr.m3u8`.
 final class DolbyVisionIFrameRendition: IFrameRendition, Sendable {
     static let maxCacheBytes = 4 << 20
-    static let maxWorkers = 2
+    static let maxWorkers = 1
 
     let width: Int
     let height: Int
@@ -446,7 +434,7 @@ final class DolbyVisionIFrameRendition: IFrameRendition, Sendable {
 /// the user's current scrub position.
 final class SlotPayloadScheduler: @unchecked Sendable {
     private static let idleExitSeconds: TimeInterval = 30
-    private static let prefetchAheadCount = 4
+    private static let prefetchAheadCount = 2
 
     struct WorkerContext {
         let produce: (Int, CancellationToken) throws -> Data
@@ -468,6 +456,7 @@ final class SlotPayloadScheduler: @unchecked Sendable {
     private let maxCacheBytes: Int
     private let maxWorkers: Int
     private let token: CancellationToken
+    private let shouldPrefetch: @Sendable () -> Bool
     private let shouldPrewarm: @Sendable () -> Bool
     private let makeWorker: @Sendable () -> WorkerContext?
 
@@ -495,6 +484,7 @@ final class SlotPayloadScheduler: @unchecked Sendable {
         maxCacheBytes: Int,
         maxWorkers: Int,
         token: CancellationToken,
+        shouldPrefetch: @escaping @Sendable () -> Bool = { true },
         shouldPrewarm: @escaping @Sendable () -> Bool = { true },
         makeWorker: @escaping @Sendable () -> WorkerContext?
     ) {
@@ -502,6 +492,7 @@ final class SlotPayloadScheduler: @unchecked Sendable {
         self.maxCacheBytes = maxCacheBytes
         self.maxWorkers = max(1, maxWorkers)
         self.token = token
+        self.shouldPrefetch = shouldPrefetch
         self.shouldPrewarm = shouldPrewarm
         self.makeWorker = makeWorker
     }
@@ -608,10 +599,12 @@ final class SlotPayloadScheduler: @unchecked Sendable {
                     demandQueue.insert(slot, at: 0) // LIFO: latest scrub position wins.
                 }
                 scheduleDirectionalPrefetchLocked(forDemanded: slot)
-                // Preempt stale prefetch/prewarm work so workers jump to the user's scrub target right away.
+                // Preempt background prewarm right away, and only preempt stale prefetches when every
+                // worker is busy so keep-alive sockets aren't torn down unnecessarily on every scrub tick.
                 let newPrefetchSet = Set(prefetchQueue)
+                let workersBusy = activeJobs.count >= maxWorkers
                 for (activeSlot, job) in activeJobs where activeSlot != slot {
-                    if job.kind == .prewarm || (job.kind == .prefetch && !newPrefetchSet.contains(activeSlot)) {
+                    if job.kind == .prewarm || (workersBusy && job.kind == .prefetch && !newPrefetchSet.contains(activeSlot)) {
                         tokensToCancel.append(job.token)
                     }
                 }
@@ -622,7 +615,6 @@ final class SlotPayloadScheduler: @unchecked Sendable {
                 for stale in tokensToCancel { stale.cancel() }
             }
         } onCancel: {
-            var cancelActive: CancellationToken?
             let cancelled: CheckedContinuation<Data, Error>? = {
                 condition.lock()
                 defer { condition.unlock() }
@@ -632,16 +624,13 @@ final class SlotPayloadScheduler: @unchecked Sendable {
                 if slotWaiters.isEmpty {
                     waiters.removeValue(forKey: slot)
                     demandQueue.removeAll { $0 == slot }
-                    // If nobody is waiting on this in-flight demand and newer demands exist, abort it.
-                    if let active = activeJobs[slot], active.kind == .demand, !demandQueue.isEmpty {
-                        cancelActive = active.token
-                    }
+                    // Let an already-in-flight small range finish cleanly (~50 ms) instead of
+                    // aborting its keep-alive socket and discarding its Demuxer.
                 } else {
                     waiters[slot] = slotWaiters
                 }
                 return cont
             }()
-            cancelActive?.cancel()
             cancelled?.resume(throwing: CancellationError())
         }
     }
@@ -672,14 +661,19 @@ final class SlotPayloadScheduler: @unchecked Sendable {
     // MARK: - Locked helpers
 
     private func scheduleDirectionalPrefetchLocked(forDemanded slot: Int) {
+        let last = lastDemandedSlot
+        lastDemandedSlot = slot
+        guard shouldPrefetch() else {
+            prefetchQueue.removeAll()
+            return
+        }
         let targets: [Int]
-        if let last = lastDemandedSlot, last != slot {
+        if let last, last != slot {
             let step = slot > last ? 1 : -1
             targets = (1...Self.prefetchAheadCount).map { slot + $0 * step }
         } else {
-            targets = [slot + 1, slot - 1, slot + 2, slot + 3]
+            targets = [slot + 1, slot - 1]
         }
-        lastDemandedSlot = slot
         prefetchQueue = targets.filter { candidate in
             candidate >= 0 && candidate < slotCount
                 && cache[candidate] == nil
@@ -839,12 +833,16 @@ final class SlotPayloadScheduler: @unchecked Sendable {
             activeJobs[candidate] = ActiveJob(kind: .demand, token: jobToken)
             return (candidate, .demand, jobToken)
         }
-        while !prefetchQueue.isEmpty {
-            let candidate = prefetchQueue.removeFirst()
-            if cache[candidate] != nil || activeJobs[candidate] != nil || prefetchSkip.contains(candidate) { continue }
-            let jobToken = CancellationToken(parent: token)
-            activeJobs[candidate] = ActiveJob(kind: .prefetch, token: jobToken)
-            return (candidate, .prefetch, jobToken)
+        if shouldPrefetch() {
+            while !prefetchQueue.isEmpty {
+                let candidate = prefetchQueue.removeFirst()
+                if cache[candidate] != nil || activeJobs[candidate] != nil || prefetchSkip.contains(candidate) { continue }
+                let jobToken = CancellationToken(parent: token)
+                activeJobs[candidate] = ActiveJob(kind: .prefetch, token: jobToken)
+                return (candidate, .prefetch, jobToken)
+            }
+        } else {
+            prefetchQueue.removeAll()
         }
         // Only 1 worker runs gentle coarse pre-warm at a time, and only when the server is not throttled.
         if !prewarmQueue.isEmpty, shouldPrewarm(), !activeJobs.values.contains(where: { $0.kind == .prewarm }) {
@@ -894,7 +892,8 @@ final class GeneratedThumbnailStore: @unchecked Sendable {
             maxCacheBytes: maxCacheBytes,
             maxWorkers: maxWorkers,
             token: token,
-            shouldPrewarm: { !file.isThrottled },
+            shouldPrefetch: { false },
+            shouldPrewarm: { false },
             makeWorker: {
                 guard let worker = KeyframeFetchWorker(
                     file: file,
@@ -1113,6 +1112,7 @@ private final class RawKeyframeStore: @unchecked Sendable {
             maxCacheBytes: maxCacheBytes,
             maxWorkers: maxWorkers,
             token: token,
+            shouldPrefetch: { false },
             shouldPrewarm: { false },
             makeWorker: {
                 let worker = RawKeyframeFetchWorker(
