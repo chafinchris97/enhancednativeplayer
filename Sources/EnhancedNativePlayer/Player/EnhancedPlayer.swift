@@ -581,6 +581,12 @@ public final class EnhancedPlayer {
         self.host = nil
     }
 
+    #if os(tvOS)
+    func logGuardedMenuPress(hasPresentedOverlay: Bool, transportBarVisible: Bool, isPlaying: Bool, source: String) {
+        log(.player).info("Prevented leaving player on Menu via \(source) while UI was open (overlay: \(hasPresentedOverlay), transport bar: \(transportBarVisible), playing: \(isPlaying))")
+    }
+    #endif
+
     // MARK: Session
 
     private func start() {

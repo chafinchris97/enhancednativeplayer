@@ -55,6 +55,12 @@ private struct PlayerRepresentable: UIViewControllerRepresentable {
 final class PlayerHostViewController: UIViewController {
     let playerViewController = AVPlayerViewController()
     private var player: EnhancedPlayer
+    #if os(tvOS)
+    private var menuGuard = MenuDismissalGuard()
+    private let menuGuardRecognizer = UITapGestureRecognizer()
+    private var isGuardingMenuResponderPress = false
+    private var didGuardCurrentMenuPress = false
+    #endif
 
     init(player: EnhancedPlayer) {
         self.player = player
@@ -69,17 +75,132 @@ final class PlayerHostViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+        #if os(tvOS)
+        // The player sets the display criteria itself, and waits for the switch before playing.
+        playerViewController.appliesPreferredDisplayCriteriaAutomatically = false
+        playerViewController.delegate = self
+        #endif
         addChild(playerViewController)
         playerViewController.view.frame = view.bounds
         playerViewController.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(playerViewController.view)
         playerViewController.didMove(toParent: self)
         #if os(tvOS)
-        // The player sets the display criteria itself, and waits for the switch before playing.
-        playerViewController.appliesPreferredDisplayCriteriaAutomatically = false
-        playerViewController.delegate = self
+        menuGuardRecognizer.allowedTouchTypes = []
+        menuGuardRecognizer.allowedPressTypes = [NSNumber(value: UIPress.PressType.menu.rawValue)]
+        menuGuardRecognizer.addTarget(self, action: #selector(handleGuardedMenuPress))
+        menuGuardRecognizer.delegate = self
+        view.addGestureRecognizer(menuGuardRecognizer)
         #endif
     }
+
+    #if os(tvOS)
+    override var preferredFocusEnvironments: [any UIFocusEnvironment] {
+        [playerViewController]
+    }
+
+    private var activePresentedOverlay: UIViewController? {
+        playerViewController.presentedViewController ?? presentedViewController
+    }
+
+    private var shouldAbsorbMenuPress: Bool {
+        menuGuard.shouldAbsorbMenuPress(
+            hasPresentedOverlay: activePresentedOverlay != nil,
+            isPlaying: player.avPlayer.timeControlStatus == .playing
+        )
+    }
+
+    private func absorbMenuPress(via source: String) {
+        let overlay = activePresentedOverlay
+        let hasPresentedOverlay = overlay != nil
+        let isPlaying = player.avPlayer.timeControlStatus == .playing
+        menuGuard.didAbsorbMenuPress(hasPresentedOverlay: hasPresentedOverlay, isPlaying: isPlaying)
+        player.logGuardedMenuPress(
+            hasPresentedOverlay: hasPresentedOverlay,
+            transportBarVisible: menuGuard.isTransportBarVisible,
+            isPlaying: isPlaying,
+            source: source
+        )
+        if let overlay {
+            if !overlay.isBeingDismissed {
+                overlay.presentingViewController?.dismiss(animated: true)
+            }
+        } else {
+            // Defer focus recovery so we don't mutate focus mid-event-dispatch before UIKit
+            // finishes cancelling the active UIPressesEvent.
+            playerViewController.setNeedsFocusUpdate()
+        }
+    }
+
+    @objc private func handleGuardedMenuPress() {
+        guard menuGuardRecognizer.state == .ended else { return }
+        didGuardCurrentMenuPress = true
+        absorbMenuPress(via: "gesture")
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let menuPresses = presses.filter { $0.type == .menu }
+        guard !menuPresses.isEmpty else {
+            super.pressesBegan(presses, with: event)
+            return
+        }
+        if shouldAbsorbMenuPress {
+            isGuardingMenuResponderPress = true
+            didGuardCurrentMenuPress = false
+            let otherPresses = presses.subtracting(menuPresses)
+            if !otherPresses.isEmpty {
+                super.pressesBegan(otherPresses, with: event)
+            }
+        } else {
+            isGuardingMenuResponderPress = false
+            didGuardCurrentMenuPress = false
+            super.pressesBegan(presses, with: event)
+        }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let menuPresses = presses.filter { $0.type == .menu }
+        guard !menuPresses.isEmpty else {
+            super.pressesEnded(presses, with: event)
+            return
+        }
+        if isGuardingMenuResponderPress || shouldAbsorbMenuPress {
+            let alreadyHandled = didGuardCurrentMenuPress
+            isGuardingMenuResponderPress = false
+            didGuardCurrentMenuPress = false
+            if !alreadyHandled {
+                absorbMenuPress(via: "responder")
+            }
+            // Swallow `.menu` so it cannot walk up to `UIApplication.pressesEnded` and exit the app.
+            let otherPresses = presses.subtracting(menuPresses)
+            if !otherPresses.isEmpty {
+                super.pressesEnded(otherPresses, with: event)
+            }
+        } else {
+            didGuardCurrentMenuPress = false
+            super.pressesEnded(presses, with: event)
+        }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let menuPresses = presses.filter { $0.type == .menu }
+        guard !menuPresses.isEmpty else {
+            super.pressesCancelled(presses, with: event)
+            return
+        }
+        let wasGuarding = isGuardingMenuResponderPress
+        isGuardingMenuResponderPress = false
+        didGuardCurrentMenuPress = false
+        if wasGuarding {
+            let otherPresses = presses.subtracting(menuPresses)
+            if !otherPresses.isEmpty {
+                super.pressesCancelled(otherPresses, with: event)
+            }
+        } else {
+            super.pressesCancelled(presses, with: event)
+        }
+    }
+    #endif
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
@@ -92,6 +213,10 @@ final class PlayerHostViewController: UIViewController {
     /// only comes once the view underneath is showing, so any disappearance counts.
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        #if os(tvOS)
+        isGuardingMenuResponderPress = false
+        didGuardCurrentMenuPress = false
+        #endif
         player.willLeave(self)
     }
 
@@ -114,6 +239,75 @@ extension PlayerHostViewController: @preconcurrency AVPlayerViewControllerDelega
     /// A scrub or skip in the system controls: the player may move it to a nearby keyframe.
     func playerViewController(_ playerViewController: AVPlayerViewController, timeToSeekAfterUserNavigatedFrom oldTime: CMTime, to targetTime: CMTime) -> CMTime {
         player.seekTarget(afterUserNavigatedFrom: oldTime, to: targetTime)
+    }
+
+    func playerViewController(
+        _ playerViewController: AVPlayerViewController,
+        willTransitionToVisibilityOfTransportBar visible: Bool,
+        with coordinator: any AVPlayerViewControllerAnimationCoordinator
+    ) {
+        let token = menuGuard.beginTransportBarTransition(visible: visible)
+        if !visible {
+            coordinator.addCoordinatedAnimations(nil) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.menuGuard.finishTransportBarTransition(token, visible: false)
+                }
+            }
+        }
+    }
+}
+
+extension PlayerHostViewController: UIGestureRecognizerDelegate {
+    private static let menuPressType = NSNumber(value: UIPress.PressType.menu.rawValue)
+
+    private func isSingleTapMenuRecognizer(_ recognizer: UIGestureRecognizer) -> Bool {
+        guard let tap = recognizer as? UITapGestureRecognizer,
+              tap.numberOfTapsRequired == 1
+        else { return false }
+        return tap.allowedPressTypes == [Self.menuPressType]
+    }
+
+    private func isOuterMenuRecognizer(_ recognizer: UIGestureRecognizer) -> Bool {
+        if isSingleTapMenuRecognizer(recognizer) { return true }
+        return !(recognizer is UILongPressGestureRecognizer)
+            && recognizer.allowedPressTypes.contains(Self.menuPressType)
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === menuGuardRecognizer else { return true }
+        return shouldAbsorbMenuPress
+    }
+
+    /// Yield to AVKit's own single-tap Menu recognizers inside `playerViewController` so they
+    /// close submenus, toolbars and the transport bar normally; only catch the press if AVKit
+    /// leaves it unhandled while the UI is open.
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        guard gestureRecognizer === menuGuardRecognizer,
+              shouldAbsorbMenuPress,
+              isSingleTapMenuRecognizer(otherGestureRecognizer),
+              let otherView = otherGestureRecognizer.view
+        else { return false }
+        return otherView.isDescendant(of: playerViewController.view)
+    }
+
+    /// Hold back any enclosing Menu recognizer (such as a `NavigationStack`, sheet,
+    /// full-screen cover or SwiftUI `.onExitCommand`) only while the player UI is open.
+    /// Returning `false` when the UI is closed keeps continuous recognizers like SwiftUI's
+    /// `UIKitGestureRecognizer` completely unobstructed.
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        guard gestureRecognizer === menuGuardRecognizer,
+              otherGestureRecognizer !== gestureRecognizer,
+              shouldAbsorbMenuPress,
+              isOuterMenuRecognizer(otherGestureRecognizer),
+              let otherView = otherGestureRecognizer.view
+        else { return false }
+        return !otherView.isDescendant(of: playerViewController.view)
     }
 }
 #endif
