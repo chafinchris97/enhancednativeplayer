@@ -582,8 +582,13 @@ public final class EnhancedPlayer {
     }
 
     #if os(tvOS)
-    func logGuardedMenuPress(hasPresentedOverlay: Bool, transportBarVisible: Bool, isPlaying: Bool, source: String) {
-        log(.player).info("Prevented leaving player on Menu via \(source) while UI was open (overlay: \(hasPresentedOverlay), transport bar: \(transportBarVisible), playing: \(isPlaying))")
+    func logGuardedMenuPress(
+        hasPresentedOverlay: Bool,
+        transportBarVisible: Bool,
+        focused: String,
+        source: String
+    ) {
+        log(.player).info("Prevented leaving player on Menu via \(source) while UI was open (overlay: \(hasPresentedOverlay), transport bar: \(transportBarVisible), focused: \(focused))")
     }
     #endif
 

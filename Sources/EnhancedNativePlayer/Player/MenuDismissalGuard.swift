@@ -19,18 +19,12 @@
 struct MenuDismissalGuard: Sendable {
     private(set) var isTransportBarVisible = false
     private var transitionID = 0
-    /// The transport bar transition for which a leaked Menu press was already absorbed while
-    /// playback was not running. While playing, the transport bar auto-hides so absorbing can
-    /// never trap the user; while paused, loading or ended, letting a second unconsumed Back
-    /// press through avoids trapping the user if AVKit refuses to hide the transport bar.
-    private var absorbedWhileNotPlayingTransitionID: Int?
 
     /// Records the start of a transport bar visibility transition. Returns a token to pass to
     /// `finishTransportBarTransition(_:visible:)` when the transition animation finishes.
     @discardableResult
     mutating func beginTransportBarTransition(visible: Bool) -> Int {
         transitionID += 1
-        absorbedWhileNotPlayingTransitionID = nil
         if visible {
             isTransportBarVisible = true
         }
@@ -46,16 +40,7 @@ struct MenuDismissalGuard: Sendable {
 
     /// Whether a Menu press that AVKit did not handle should be absorbed instead of reaching
     /// the enclosing presentation.
-    func shouldAbsorbMenuPress(hasPresentedOverlay: Bool, isPlaying: Bool) -> Bool {
-        if hasPresentedOverlay { return true }
-        guard isTransportBarVisible else { return false }
-        if isPlaying { return true }
-        return absorbedWhileNotPlayingTransitionID != transitionID
-    }
-
-    /// Records that a leaked Menu press was absorbed.
-    mutating func didAbsorbMenuPress(hasPresentedOverlay: Bool, isPlaying: Bool) {
-        guard !hasPresentedOverlay, !isPlaying else { return }
-        absorbedWhileNotPlayingTransitionID = transitionID
+    func shouldAbsorbMenuPress(hasPresentedOverlay: Bool) -> Bool {
+        hasPresentedOverlay || isTransportBarVisible
     }
 }
