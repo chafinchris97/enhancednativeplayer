@@ -1081,7 +1081,7 @@ private final class KeyframeFetchWorker {
             }
             guard found else { return nil }
             defer { packet.unref() }
-            let codecParams = UnsafePointer(demuxer.stream(media.video.streamIndex).pointee.codecpar)
+            let codecParams = UnsafePointer((try demuxer.stream(media.video.streamIndex)).pointee.codecpar)
             return decoder.jpeg(from: packet, targetSize: targetSize, codecParameters: codecParams)
         } catch {
             // An I/O error or mid-cluster cancellation can poison libavformat's AVIOContext /

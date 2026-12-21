@@ -1,6 +1,6 @@
 import Foundation
 
-public enum EnhancedPlayerError: Error, LocalizedError, Sendable {
+public enum EnhancedPlayerError: Error, LocalizedError, CustomStringConvertible, Sendable {
     case http(status: Int, url: URL)
     case rangeRequestsUnsupported(URL)
     case network(String)
@@ -17,8 +17,8 @@ public enum EnhancedPlayerError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .http(let status, let url): "HTTP \(status) from \(url.absoluteString)"
-        case .rangeRequestsUnsupported(let url): "\(url.absoluteString) did not answer a range request with 206 Partial Content"
+        case .http(let status, let url): "HTTP \(status) from \(url.redactedForLog)"
+        case .rangeRequestsUnsupported(let url): "\(url.redactedForLog) did not answer a range request with 206 Partial Content"
         case .network(let message): "Network error: \(message)"
         case .ffmpeg(let operation, let code, let message): "\(operation) failed (\(code)): \(message)"
         case .noVideoStream: "The file has no video stream"
@@ -31,5 +31,27 @@ public enum EnhancedPlayerError: Error, LocalizedError, Sendable {
         case .unsupportedSubtitleFormat(let url): "\(url.lastPathComponent) is not an SRT, WebVTT or ASS file"
         case .subtitleTooLarge(let url): "\(url.lastPathComponent) is larger than \(ExternalSubtitleLoader.maxBytes >> 20) MB"
         }
+    }
+
+    public var description: String {
+        errorDescription ?? "EnhancedPlayerError"
+    }
+}
+
+extension Error {
+    /// Safe description for public system logs, stripping URL query strings and credentials
+    /// from `EnhancedPlayerError` and `URLError`.
+    var logDescription: String {
+        if let playerError = self as? EnhancedPlayerError {
+            return playerError.description
+        }
+        if let urlError = self as? URLError {
+            let target = urlError.failingURL.map { " (\($0.redactedForLog))" } ?? ""
+            return "URLError \(urlError.code.rawValue)\(target): \(urlError.localizedDescription)"
+        }
+        if let failure = self as? RangeConnection.Failure {
+            return failure.description
+        }
+        return localizedDescription
     }
 }

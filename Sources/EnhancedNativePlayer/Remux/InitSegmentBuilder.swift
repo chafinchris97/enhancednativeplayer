@@ -17,7 +17,7 @@ enum InitSegmentBuilder {
         let video = rewriter == nil ? context.media.video : context.media.video.sdrVariant
         let demuxer = try Demuxer(file: context.file, token: token)
         demuxer.discardAll(except: [video.streamIndex])
-        let input = demuxer.stream(video.streamIndex)
+        let input = try demuxer.stream(video.streamIndex)
         let writer = try FragmentedMP4Writer { try VideoProducer.configure($0, from: input, video: video, rewriter: rewriter) }
         return try muxFirstPacket(of: video.streamIndex, demuxer: demuxer, writer: writer)
     }
@@ -46,7 +46,7 @@ enum InitSegmentBuilder {
     static func audio(_ context: RemuxContext, track: AudioTrack, token: CancellationToken) throws -> Data {
         let demuxer = try Demuxer(file: context.file, token: token)
         demuxer.discardAll(except: [track.streamIndex])
-        let input = demuxer.stream(track.streamIndex)
+        let input = try demuxer.stream(track.streamIndex)
         switch track.delivery {
         case .copy:
             let writer = try FragmentedMP4Writer { try AudioCopyProducer.configure($0, from: input) }

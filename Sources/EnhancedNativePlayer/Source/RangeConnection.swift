@@ -70,6 +70,7 @@ final class RangeConnection: @unchecked Sendable {
     /// The response was read to its end and the socket is free for the next request.
     private var idle = false
     private let initialOrigin: Endpoint?
+    private let originURL: URL
     private var url: URL
     private var redirects = 0
     private var connection: NWConnection?
@@ -85,9 +86,10 @@ final class RangeConnection: @unchecked Sendable {
     private var failure: Error?
     private var timer: DispatchWorkItem?
 
-    init(url: URL, headers: [String: String], offset: Int64, end: Int64? = nil, reusing previous: RangeConnection? = nil, timeout: TimeInterval = RangeConnection.timeout, queue: DispatchQueue) {
+    init(url: URL, originURL: URL? = nil, headers: [String: String], offset: Int64, end: Int64? = nil, reusing previous: RangeConnection? = nil, timeout: TimeInterval = RangeConnection.timeout, queue: DispatchQueue) {
         self.url = url
-        self.initialOrigin = Self.endpoint(for: url)
+        self.originURL = originURL ?? url
+        self.initialOrigin = Self.endpoint(for: self.originURL)
         self.headers = headers
         self.offset = offset
         self.end = end
@@ -139,7 +141,7 @@ final class RangeConnection: @unchecked Sendable {
 
     private static func endpoint(for url: URL) -> Endpoint? {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              let host = url.host, !host.isEmpty else { return nil }
+              let host = url.host?.lowercased(), !host.isEmpty else { return nil }
         let secure = scheme == "https"
         return Endpoint(host: host, port: url.port ?? (secure ? 443 : 80), secure: secure)
     }
@@ -238,15 +240,12 @@ final class RangeConnection: @unchecked Sendable {
         if port != (secure ? 443 : 80) { hostField += ":\(port)" }
 
         var lines = ["GET \(target) HTTP/1.1", "Host: \(hostField)"]
-        let crossOrigin = initialOrigin != nil && endpoint() != initialOrigin
-        var reserved: Set<String> = ["host", "range", "connection", "accept-encoding", "content-length", "transfer-encoding"]
-        if crossOrigin {
-            reserved.formUnion(["authorization", "cookie"])
-        }
-        for (name, value) in headers where !reserved.contains(name.lowercased()) {
+        let reserved: Set<String> = ["host", "range", "connection", "accept-encoding", "content-length", "transfer-encoding"]
+        let filteredHeaders = HTTPHeaderSanitizer.filtered(headers, for: url, origin: originURL, excluding: reserved)
+        for (name, value) in filteredHeaders {
             lines.append("\(name): \(value)")
         }
-        if !headers.keys.contains(where: { $0.lowercased() == "user-agent" }) {
+        if !filteredHeaders.contains(where: { $0.name.lowercased() == "user-agent" }) {
             lines.append("User-Agent: EnhancedNativePlayer")
         }
         let range = end.map { "bytes=\(offset)-\($0 - 1)" } ?? "bytes=\(offset)-"
@@ -315,7 +314,7 @@ final class RangeConnection: @unchecked Sendable {
             redirects += 1
             guard redirects <= Self.maxRedirects else { return fail(Failure.tooManyRedirects) }
             guard let next = URL(string: location, relativeTo: url)?.absoluteURL else {
-                return fail(Failure.malformed("redirect to \(location)"))
+                return fail(Failure.malformed("invalid redirect location"))
             }
             connection?.cancel()
             connection = nil

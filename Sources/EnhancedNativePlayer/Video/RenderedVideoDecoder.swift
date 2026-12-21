@@ -98,7 +98,7 @@ final class RenderedVideoDecoder {
         frameRate = video.frameRate ?? 10_000_000 / Double(frameTicks)
         converter = PixelBufferConverter(source: source)
 
-        let stream = demuxer.stream(video.streamIndex)
+        let stream = try demuxer.stream(video.streamIndex)
         guard let decoder = VideoRoute.decoder(for: AVCodecID(source.codecID)) else {
             throw EnhancedPlayerError.unsupportedVideoCodec(source.codecName)
         }

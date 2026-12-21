@@ -19,7 +19,7 @@ enum MediaProbe {
 
         let videoIndex = av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
         guard videoIndex >= 0 else { throw EnhancedPlayerError.noVideoStream }
-        let videoStream = demuxer.stream(videoIndex)
+        let videoStream = try demuxer.stream(videoIndex)
 
         // Matroska parses Cues lazily on the first seek; this also puts us back at the start.
         _ = av_seek_frame(ctx, videoIndex, 0, AVSEEK_FLAG_BACKWARD)
@@ -124,8 +124,10 @@ enum MediaProbe {
         }
 
         var dolbyVision: DolbyVisionConfiguration?
-        if let side = par.codedSideData(AV_PKT_DATA_DOVI_CONF) {
-            let record = side.pointee.data.withMemoryRebound(to: AVDOVIDecoderConfigurationRecord.self, capacity: 1) { $0.pointee }
+        if let side = par.codedSideData(AV_PKT_DATA_DOVI_CONF),
+           let data = side.pointee.data,
+           side.pointee.size >= MemoryLayout<AVDOVIDecoderConfigurationRecord>.size {
+            let record = UnsafeRawPointer(data).loadUnaligned(as: AVDOVIDecoderConfigurationRecord.self)
             dolbyVision = DolbyVisionConfiguration(
                 profile: Int(record.dv_profile),
                 level: Int(record.dv_level),
@@ -245,7 +247,7 @@ enum MediaProbe {
     private static func audioTracks(_ demuxer: Demuxer) -> [AudioTrack] {
         var tracks: [AudioTrack] = []
         for i in 0..<demuxer.streamCount {
-            let stream = demuxer.stream(i)
+            guard let stream = try? demuxer.stream(i) else { continue }
             let par = stream.codecpar
             guard par.pointee.codec_type == AVMEDIA_TYPE_AUDIO, par.pointee.sample_rate > 0 else { continue }
             let id = par.pointee.codec_id
@@ -277,7 +279,7 @@ enum MediaProbe {
     private static func subtitleTracks(_ demuxer: Demuxer, usesDTS: Bool) -> [SubtitleTrack] {
         var tracks: [SubtitleTrack] = []
         for i in 0..<demuxer.streamCount {
-            let stream = demuxer.stream(i)
+            guard let stream = try? demuxer.stream(i) else { continue }
             let par = stream.codecpar
             guard par.pointee.codec_type == AVMEDIA_TYPE_SUBTITLE else { continue }
             var format: SubtitleTextFormat?
@@ -324,7 +326,8 @@ enum MediaProbe {
                 firstSample = Array(UnsafeBufferPointer(start: packet.pointer.pointee.data, count: Int(packet.pointer.pointee.size)))
             } else if pendingEAC3.contains(packet.streamIndex) {
                 pendingEAC3.remove(packet.streamIndex)
-                if decodedProfile(packet, stream: demuxer.stream(packet.streamIndex)) == AV_PROFILE_EAC3_DDP_ATMOS {
+                if let audioStream = try? demuxer.stream(packet.streamIndex),
+                   decodedProfile(packet, stream: audioStream) == AV_PROFILE_EAC3_DDP_ATMOS {
                     atmos.insert(packet.streamIndex)
                 }
             }

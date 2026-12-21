@@ -25,20 +25,29 @@ MACOS_MIN=14.0
 LIBRARIES="avutil swresample avcodec avformat"
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-WORK=${1:-${TMPDIR:-/tmp}/enp-ffmpeg-build}
+if [ $# -ge 1 ] && [ -n "$1" ]; then
+	WORK=$1
+else
+	WORK=$(mktemp -d "${TMPDIR:-/tmp}/enp-ffmpeg-build.XXXXXX")
+fi
 JOBS=$(sysctl -n hw.ncpu)
 mkdir -p "$WORK/src"
 
 fetch() {
 	name=$1 url=$2 sha=$3
-	[ -d "$WORK/src/$name" ] && return
-	curl -fsSL "$url" -o "$WORK/src/$name.tar.xz"
-	echo "$sha  $WORK/src/$name.tar.xz" | shasum -a 256 -c - >/dev/null \
-		|| { echo "$name.tar.xz does not match its pinned checksum" >&2; exit 1; }
-	tar -xJ -C "$WORK/src" -f "$WORK/src/$name.tar.xz"
+	archive="$WORK/src/$name.tar.xz"
+	if [ ! -f "$archive" ]; then
+		tmp="$archive.tmp.$$"
+		curl -fsSL "$url" -o "$tmp"
+		mv "$tmp" "$archive"
+	fi
+	echo "$sha  $archive" | shasum -a 256 -c - >/dev/null \
+		|| { rm -f "$archive"; echo "$name.tar.xz does not match its pinned checksum" >&2; exit 1; }
+	rm -rf "$WORK/src/$name"
+	tar -xJ -C "$WORK/src" -f "$archive"
 }
-fetch "ffmpeg-$FFMPEG" "https://ffmpeg.org/releases/ffmpeg-$FFMPEG.tar.xz" $FFMPEG_SHA256
-fetch "dav1d-$DAV1D" "https://downloads.videolan.org/pub/videolan/dav1d/$DAV1D/dav1d-$DAV1D.tar.xz" $DAV1D_SHA256
+fetch "ffmpeg-$FFMPEG" "https://ffmpeg.org/releases/ffmpeg-$FFMPEG.tar.xz" "$FFMPEG_SHA256"
+fetch "dav1d-$DAV1D" "https://downloads.videolan.org/pub/videolan/dav1d/$DAV1D/dav1d-$DAV1D.tar.xz" "$DAV1D_SHA256"
 
 # A patched copy of FFmpeg, made again whenever this script runs so a changed patch counts.
 rm -rf "$WORK/ffmpeg"

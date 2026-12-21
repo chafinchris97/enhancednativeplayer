@@ -12,28 +12,44 @@
 set -eu
 
 LIBASS=0.17.5
+LIBASS_SHA256=2dca25c0e0c837ddf00b52011b3f82cac1e4ddd3ad018227806b0c2288864acc
 FREETYPE=2.15.0
+FREETYPE_SHA256=93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5
 FRIBIDI=1.0.18
+FRIBIDI_SHA256=1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f
 HARFBUZZ=15.1.0
+HARFBUZZ_SHA256=0fc7c565443a5f4be7da65ac5ee5bd737d9b158dc908708b7689a0a5796b0c8d
 IOS_MIN=17.0
 TVOS_MIN=17.0
 MACOS_MIN=14.0
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-WORK=${1:-${TMPDIR:-/tmp}/enp-libass-build}
+if [ $# -ge 1 ] && [ -n "$1" ]; then
+	WORK=$1
+else
+	WORK=$(mktemp -d "${TMPDIR:-/tmp}/enp-libass-build.XXXXXX")
+fi
 OUT="$ROOT/Frameworks/EPLibass.xcframework"
 JOBS=$(sysctl -n hw.ncpu)
 mkdir -p "$WORK/src"
 
 fetch() {
-	name=$1 url=$2
-	[ -d "$WORK/src/$name" ] && return
-	curl -fsSL "$url" | tar -xJ -C "$WORK/src"
+	name=$1 url=$2 sha=$3
+	archive="$WORK/src/$name.tar.xz"
+	if [ ! -f "$archive" ]; then
+		tmp="$archive.tmp.$$"
+		curl -fsSL "$url" -o "$tmp"
+		mv "$tmp" "$archive"
+	fi
+	echo "$sha  $archive" | shasum -a 256 -c - >/dev/null \
+		|| { rm -f "$archive"; echo "$name.tar.xz does not match its pinned checksum" >&2; exit 1; }
+	rm -rf "$WORK/src/$name"
+	tar -xJ -C "$WORK/src" -f "$archive"
 }
-fetch "libass-$LIBASS" "https://github.com/libass/libass/releases/download/$LIBASS/libass-$LIBASS.tar.xz"
-fetch "freetype-$FREETYPE" "https://download.savannah.gnu.org/releases/freetype/freetype-$FREETYPE.tar.xz"
-fetch "fribidi-$FRIBIDI" "https://github.com/fribidi/fribidi/releases/download/v$FRIBIDI/fribidi-$FRIBIDI.tar.xz"
-fetch "harfbuzz-$HARFBUZZ" "https://github.com/harfbuzz/harfbuzz/releases/download/$HARFBUZZ/harfbuzz-$HARFBUZZ.tar.xz"
+fetch "libass-$LIBASS" "https://github.com/libass/libass/releases/download/$LIBASS/libass-$LIBASS.tar.xz" "$LIBASS_SHA256"
+fetch "freetype-$FREETYPE" "https://download.savannah.gnu.org/releases/freetype/freetype-$FREETYPE.tar.xz" "$FREETYPE_SHA256"
+fetch "fribidi-$FRIBIDI" "https://github.com/fribidi/fribidi/releases/download/v$FRIBIDI/fribidi-$FRIBIDI.tar.xz" "$FRIBIDI_SHA256"
+fetch "harfbuzz-$HARFBUZZ" "https://github.com/harfbuzz/harfbuzz/releases/download/$HARFBUZZ/harfbuzz-$HARFBUZZ.tar.xz" "$HARFBUZZ_SHA256"
 
 # Builds every library for one SDK and architecture into $WORK/<slice>/prefix and merges
 # them into $WORK/<slice>/libass-merged.a.

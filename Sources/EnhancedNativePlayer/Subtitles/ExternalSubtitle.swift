@@ -45,27 +45,28 @@ struct LoadedExternalSubtitle: Sendable {
 enum ExternalSubtitleLoader {
     static let maxBytes = 10 << 20
 
-    static func load(_ subtitle: ExternalSubtitle, headers: [String: String]) async throws -> LoadedExternalSubtitle {
-        let data = try await fetch(subtitle.url, headers: headers)
+    static func load(_ subtitle: ExternalSubtitle, headers: [String: String], originURL: URL? = nil) async throws -> LoadedExternalSubtitle {
+        let data = try await fetch(subtitle.url, headers: headers, originURL: originURL)
         let content = try ExternalSubtitleParser.parse(data, fileExtension: subtitle.url.pathExtension, url: subtitle.url)
         var fonts: [ASSFont] = []
         if case .ass = content {
             for url in subtitle.fonts {
-                fonts.append(ASSFont(name: url.lastPathComponent, data: Array(try await fetch(url, headers: headers))))
+                fonts.append(ASSFont(name: url.lastPathComponent, data: Array(try await fetch(url, headers: headers, originURL: originURL))))
             }
         }
         return LoadedExternalSubtitle(subtitle: subtitle, content: content, fonts: fonts)
     }
 
-    private static func fetch(_ url: URL, headers: [String: String]) async throws -> Data {
-        var request = URLRequest(url: url)
-        for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
-        let (data, response) = try await URLSession.shared.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw EnhancedPlayerError.http(status: http.statusCode, url: url)
+    private static func fetch(_ url: URL, headers: [String: String], originURL: URL?) async throws -> Data {
+        do {
+            return try await AuxiliaryHTTP.fetch(url, headers: headers, originURL: originURL, maxBytes: maxBytes)
+        } catch AuxiliaryHTTP.FetchError.httpStatus(let status) {
+            throw EnhancedPlayerError.http(status: status, url: url)
+        } catch AuxiliaryHTTP.FetchError.responseTooLarge {
+            throw EnhancedPlayerError.subtitleTooLarge(url)
+        } catch AuxiliaryHTTP.FetchError.unsupportedScheme {
+            throw EnhancedPlayerError.network("unsupported URL scheme")
         }
-        guard data.count <= maxBytes else { throw EnhancedPlayerError.subtitleTooLarge(url) }
-        return data
     }
 }
 

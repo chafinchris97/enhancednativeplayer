@@ -86,7 +86,7 @@ final class EnhancedPlaybackSession: Sendable {
         Task.detached(priority: .utility) { SessionCache.removeStale(in: base, logger: sweepLogger) }
 
         let headers = configuration.httpHeaders
-        let externalTask = Task { await loadExternalSubtitles(externalSubtitles, headers: headers, logger: logger.category(.subtitles)) }
+        let externalTask = Task { await loadExternalSubtitles(externalSubtitles, headers: headers, originURL: url, logger: logger.category(.subtitles)) }
         defer { externalTask.cancel() }
 
         let token = CancellationToken()
@@ -128,6 +128,7 @@ final class EnhancedPlaybackSession: Sendable {
                     duration: plan.segments.reduce(0) { $0 + $1.duration },
                     originSeconds: Double(context.originTicks) / 10_000_000,
                     headers: headers,
+                    originURL: url,
                     logger: trickplayLogger
                 )
             } ?? GeneratedTrickplayRendition(context: context, sharedDecoder: sharedThumbnailDecoder, logger: trickplayLogger)
@@ -164,14 +165,14 @@ final class EnhancedPlaybackSession: Sendable {
     }
 
     /// Fetches every external subtitle at once. One that fails is logged and left out.
-    private static func loadExternalSubtitles(_ subtitles: [ExternalSubtitle], headers: [String: String], logger: Logger) async -> [LoadedExternalSubtitle] {
+    private static func loadExternalSubtitles(_ subtitles: [ExternalSubtitle], headers: [String: String], originURL: URL, logger: Logger) async -> [LoadedExternalSubtitle] {
         await withTaskGroup(of: (Int, LoadedExternalSubtitle?).self) { group in
             for (index, subtitle) in subtitles.enumerated() {
                 group.addTask {
                     do {
-                        return (index, try await ExternalSubtitleLoader.load(subtitle, headers: headers))
+                        return (index, try await ExternalSubtitleLoader.load(subtitle, headers: headers, originURL: originURL))
                     } catch {
-                        logger.warning("External subtitle \(subtitle.url.lastPathComponent) left out: \(error.localizedDescription)")
+                        logger.warning("External subtitle \(subtitle.url.lastPathComponent) left out: \(error.logDescription)")
                         return (index, nil)
                     }
                 }
@@ -715,7 +716,7 @@ final class PlaybackSessionCore: Sendable {
             return Response(status: .internalServerError)
         } catch {
             if !(error is CancellationError) {
-                logger.error("\(fileName): \(error.localizedDescription)")
+                logger.error("\(fileName): \(error.logDescription)")
             }
             return Response(status: .internalServerError)
         }

@@ -57,7 +57,7 @@ struct AudioCopyProducer: SegmentProducer {
     func produce(_ run: RemuxRun) throws {
         let start = run.startSegment
         let demuxer = try openAudioDemuxer(context: context, track: track, start: start, token: run.token)
-        let input = demuxer.stream(track.streamIndex)
+        let input = try demuxer.stream(track.streamIndex)
         let writer = try FragmentedMP4Writer { try Self.configure($0, from: input) }
         let emitter = SegmentEmitter(writer: writer, run: run, segmentCount: context.plan.count)
         let inTB = track.timeBase

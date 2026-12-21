@@ -1,0 +1,429 @@
+import CoreVideo
+import EPLibavcodec
+import EPLibavutil
+import Foundation
+import Logging
+import Network
+import PixelInterleave
+import Testing
+@testable import EnhancedNativePlayer
+
+@Suite(.serialized)
+struct SecurityTests {
+    // MARK: - 1. Cross-Origin Redirect Credential Stripping (RangeConnection + RemoteFile)
+
+    @Test func remoteFileStripsCredentialsAcrossCachedCrossOriginRedirect() async throws {
+        let blockSize = 64 << 10
+        // 40 blocks (> reach=16) so lookup and small-range reads open fresh connections to cached `target`.
+        let fileData = Data((0..<(blockSize * 40)).map { UInt8($0 % 251) })
+
+        let targetServer = try await HeaderCapturingServer(mode: .serveFile(fileData))
+        defer { targetServer.stop() }
+        let originServer = try await HeaderCapturingServer(mode: .redirect(to: targetServer.url))
+        defer { originServer.stop() }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ENP-sec-redirect-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let headers = [
+            "Authorization": "Bearer SUPER_SECRET_TOKEN",
+            "Cookie": "session=SECRET_COOKIE",
+            "X-Emby-Token": "SECRET_EMBY_TOKEN",
+            "X-Plex-Token": "SECRET_PLEX_TOKEN",
+            "User-Agent": "TestClient/1.0",
+        ]
+
+        // 1. Initial open hits originServer (with credentials), redirects to targetServer (without credentials).
+        let remote = try await RemoteFile.open(
+            url: originServer.url,
+            headers: headers,
+            directory: dir,
+            blockSize: blockSize,
+            diskBudget: 0,
+            logger: Logger(label: "test")
+        )
+        defer { remote.close() }
+
+        // 2. Subsequent RemoteFile block fetch goes directly to cached `target` (targetServer) — must still strip credentials!
+        let reader = remote.makeReader(role: .lookup)
+        defer { remote.closeReader(reader) }
+        let block35 = try remote.block(35, for: reader, token: CancellationToken())
+        #expect(block35 == fileData[(35 * blockSize)..<(36 * blockSize)])
+
+        // 3. Subsequent SmallRangeFetcher read also uses cached `target` — must also strip credentials!
+        let small = remote.makeSmallRangeFetcher()
+        defer { small.close() }
+        let smallSlice = try small.read(offset: Int64(blockSize * 25), end: Int64(blockSize * 25 + 1024), token: CancellationToken())
+        #expect(smallSlice == fileData[(25 * blockSize)..<(25 * blockSize + 1024)])
+
+        // Origin received credentials on initial request.
+        #expect(originServer.capturedHeads.count >= 1)
+        #expect(originServer.capturedHeads[0].contains("Bearer SUPER_SECRET_TOKEN"))
+
+        // Target (cross-origin) must NEVER have received any credentials on ANY request (initial, cached RemoteFile, or SmallRangeFetcher).
+        #expect(targetServer.capturedHeads.count >= 3)
+        for head in targetServer.capturedHeads {
+            #expect(!head.localizedCaseInsensitiveContains("SUPER_SECRET_TOKEN"))
+            #expect(!head.localizedCaseInsensitiveContains("SECRET_COOKIE"))
+            #expect(!head.localizedCaseInsensitiveContains("SECRET_EMBY_TOKEN"))
+            #expect(!head.localizedCaseInsensitiveContains("SECRET_PLEX_TOKEN"))
+            #expect(!head.localizedCaseInsensitiveContains("authorization:"))
+            #expect(!head.localizedCaseInsensitiveContains("cookie:"))
+            #expect(head.contains("User-Agent: TestClient/1.0"))
+        }
+    }
+
+    @Test func headerSanitizerRejectsCRLFAndDowngrades() {
+        let httpsOrigin = URL(string: "https://media.example.com/video.mkv")!
+        let httpSameHost = URL(string: "http://media.example.com/video.mkv")!
+        let httpsSameOrigin = URL(string: "https://media.example.com:443/sub.srt")!
+        let otherOrigin = URL(string: "https://cdn.other.example/sub.srt")!
+
+        let headers = [
+            "Authorization": "Bearer SECRET",
+            "X-Emby-Token": "TOKEN",
+            "User-Agent": "Player/1.0",
+            "Bad-Value": "ok\r\nX-Injected: evil",
+            "Bad\r\nName": "value",
+            "Bad:Name": "value",
+        ]
+
+        // Same origin keeps auth headers, drops CRLF/malformed headers.
+        let same = HTTPHeaderSanitizer.filtered(headers, for: httpsSameOrigin, origin: httpsOrigin)
+        let sameDict = Dictionary(uniqueKeysWithValues: same)
+        #expect(sameDict["Authorization"] == "Bearer SECRET")
+        #expect(sameDict["X-Emby-Token"] == "TOKEN")
+        #expect(sameDict["User-Agent"] == "Player/1.0")
+        #expect(sameDict["Bad-Value"] == nil)
+        #expect(sameDict["Bad\r\nName"] == nil)
+        #expect(sameDict["Bad:Name"] == nil)
+
+        // Cross-origin drops auth/custom headers, keeps safe headers.
+        let cross = Dictionary(uniqueKeysWithValues: HTTPHeaderSanitizer.filtered(headers, for: otherOrigin, origin: httpsOrigin))
+        #expect(cross["Authorization"] == nil)
+        #expect(cross["X-Emby-Token"] == nil)
+        #expect(cross["User-Agent"] == "Player/1.0")
+
+        // HTTPS -> HTTP downgrade drops auth/custom headers even on same host.
+        let downgrade = Dictionary(uniqueKeysWithValues: HTTPHeaderSanitizer.filtered(headers, for: httpSameHost, origin: httpsOrigin))
+        #expect(downgrade["Authorization"] == nil)
+        #expect(downgrade["X-Emby-Token"] == nil)
+        #expect(downgrade["User-Agent"] == "Player/1.0")
+    }
+
+    // MARK: - 2. AuxiliaryHTTP Cross-Origin, Redirect, Scheme & Streaming Size Enforcement
+
+    @Test func auxiliaryHTTPStripsCrossOriginHeadersAndBlocksFileRedirects() async throws {
+        let srtBody = Data("1\n00:00:01,000 --> 00:00:02,000\nHello\n".utf8)
+        let thirdParty = try await HeaderCapturingServer(mode: .serveOK(srtBody))
+        defer { thirdParty.stop() }
+        let redirectToThirdParty = try await HeaderCapturingServer(mode: .redirect(to: thirdParty.url))
+        defer { redirectToThirdParty.stop() }
+
+        let tempFile = FileManager.default.temporaryDirectory.appendingPathComponent("enp-secret-\(UUID().uuidString).txt")
+        try Data("LOCAL_SECRET".utf8).write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+        let redirectToFile = try await HeaderCapturingServer(mode: .redirect(to: tempFile))
+        defer { redirectToFile.stop() }
+
+        let headers = [
+            "Authorization": "Bearer MEDIA_SECRET",
+            "X-Emby-Token": "EMBY_SECRET",
+            "User-Agent": "Player/1.0",
+        ]
+
+        // Direct fetch to a different origin than `originURL` must not send auth headers.
+        let data1 = try await AuxiliaryHTTP.fetch(thirdParty.url, headers: headers, originURL: redirectToThirdParty.url, maxBytes: 1024)
+        #expect(data1 == srtBody)
+
+        // Same-origin fetch that redirects to thirdParty must strip auth headers on the redirect hop.
+        let data2 = try await AuxiliaryHTTP.fetch(redirectToThirdParty.url, headers: headers, originURL: redirectToThirdParty.url, maxBytes: 1024)
+        #expect(data2 == srtBody)
+
+        #expect(thirdParty.capturedHeads.count == 2)
+        for head in thirdParty.capturedHeads {
+            #expect(!head.localizedCaseInsensitiveContains("MEDIA_SECRET"))
+            #expect(!head.localizedCaseInsensitiveContains("EMBY_SECRET"))
+            #expect(!head.localizedCaseInsensitiveContains("authorization:"))
+        }
+
+        // HTTP redirect to file:// must be refused.
+        await #expect(throws: (any Error).self) {
+            _ = try await AuxiliaryHTTP.fetch(redirectToFile.url, headers: headers, originURL: redirectToFile.url, maxBytes: 1024)
+        }
+
+        // Unsupported schemes (e.g. data:) must be rejected.
+        let dataURL = URL(string: "data:text/plain,hello")!
+        await #expect(throws: AuxiliaryHTTP.FetchError.self) {
+            _ = try await AuxiliaryHTTP.fetch(dataURL, headers: headers, originURL: nil, maxBytes: 1024)
+        }
+
+        // Streaming size limit rejects oversized response.
+        let largeBody = Data(repeating: 0x41, count: 64 * 1024)
+        let largeServer = try await HeaderCapturingServer(mode: .serveOK(largeBody))
+        defer { largeServer.stop() }
+        await #expect(throws: AuxiliaryHTTP.FetchError.self) {
+            _ = try await AuxiliaryHTTP.fetch(largeServer.url, headers: [:], originURL: largeServer.url, maxBytes: 4096)
+        }
+    }
+
+    // MARK: - 3. HLS Master Playlist Injection Prevention
+
+    @Test func playlistBuilderSanitizesNewlinesAndControlCharactersInTrackMetadata() {
+        let ms = Rational(num: 1, den: 1000)
+        let video = VideoTrack(
+            streamIndex: 0, codec: .h264, timeBase: ms, width: 1920, height: 1080, frameRate: 24,
+            frameDuration: 42, reorderDepth: 0, bitRate: nil, range: .sdr, dolbyVision: nil,
+            extradata: [], profile: 100, level: 40
+        )
+        let maliciousTitle = "English\"\r\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://attacker.example/evil.m3u8\u{2028}#EXT-X-KEY:METHOD=NONE\0"
+        let audio = AudioTrack(
+            index: 0, streamIndex: 1, codecID: 0, codecName: "aac", profile: 0, profileName: nil,
+            timeBase: ms, startTime: 0, sampleRate: 48000, channels: 2, bitsPerRawSample: 0,
+            language: "eng", title: maliciousTitle, bitRate: nil, isDefault: true, isAtmos: false,
+            delivery: .copy, extradata: []
+        )
+        let media = MediaInfo(
+            formatName: "matroska", fileSize: 1_000_000, durationSeconds: 12, bitRate: nil,
+            video: video, audio: [audio], subtitles: [],
+            keyframes: KeyframeIndex(timestamps: [0, 6000], positions: [0, 1], timeBase: ms, usesDecodeTimestamps: false, presentationOffset: 0),
+            videoEndTimestamp: 12000
+        )
+        let plan = SegmentPlan(keyframes: media.keyframes.timestamps, timeBase: ms, hlsTime: 6, end: media.videoEndTimestamp)
+        let builder = PlaylistBuilder(media: media, plan: plan, subtitleGrid: SubtitleGrid(totalTicks: 120_000_000))
+        let master = builder.master()
+
+        let lines = master.components(separatedBy: "\n")
+        // Must have exactly one #EXT-X-MEDIA line and one #EXT-X-STREAM-INF line (the real video variant).
+        #expect(lines.filter { $0.hasPrefix("#EXT-X-MEDIA:") }.count == 1)
+        #expect(lines.filter { $0.hasPrefix("#EXT-X-STREAM-INF:") }.count == 1)
+        #expect(!lines.contains { $0.hasPrefix("https://attacker.example") })
+        #expect(!lines.contains { $0.hasPrefix("#EXT-X-KEY:") })
+        #expect(!master.contains("\r"))
+        #expect(!master.contains("\0"))
+        #expect(!master.contains("\u{2028}"))
+    }
+
+    // MARK: - 4. URL Redaction in Errors and Logs
+
+    @Test func errorDescriptionsRedactQueryTokensAndUserinfo() {
+        let secretURL = URL(string: "https://alice:s3cr3t@media.example.com:8443/library/movie.mkv?api_key=TOP_SECRET_KEY&X-Plex-Token=PLEX123#frag")!
+
+        let httpError = EnhancedPlayerError.http(status: 403, url: secretURL)
+        let rangeError = EnhancedPlayerError.rangeRequestsUnsupported(secretURL)
+        let subError = EnhancedPlayerError.subtitleTooLarge(secretURL)
+        let urlError = URLError(.timedOut, userInfo: [NSURLErrorFailingURLErrorKey: secretURL])
+
+        for text in [
+            httpError.localizedDescription,
+            "\(httpError)",
+            httpError.logDescription,
+            rangeError.localizedDescription,
+            "\(rangeError)",
+            subError.logDescription,
+            urlError.logDescription,
+        ] {
+            #expect(!text.contains("TOP_SECRET_KEY"))
+            #expect(!text.contains("PLEX123"))
+            #expect(!text.contains("s3cr3t"))
+            #expect(!text.contains("alice"))
+            #expect(!text.contains("frag"))
+        }
+        #expect(httpError.logDescription.contains("https://media.example.com:8443/…/movie.mkv"))
+    }
+
+    // MARK: - 5. PixelBufferConverter & PixelInterleave Bounds / Stride / Odd Dimensions
+
+    @Test func pixelBufferConverterRejectsMalformedStridesAndHandlesOddDimensions() {
+        let source = RenderedVideoSource(
+            codecID: AV_CODEC_ID_AV1.rawValue, codecName: "av1", pixelFormat: AV_PIX_FMT_YUV420P.rawValue,
+            sampleAspect: Rational(num: 1, den: 1), colorPrimaries: 1, colorTransfer: 1, colorSpace: 1, colorRange: 1
+        )
+        let converter = PixelBufferConverter(source: source)
+
+        // Overflow-safe bytesPerFrame.
+        #expect(PixelBufferConverter.bytesPerFrame(width: Int.max, height: Int.max, pixelFormat: AV_PIX_FMT_YUV420P10LE.rawValue) == Int.max)
+        #expect(PixelBufferConverter.bytesPerFrame(width: -10, height: 100, pixelFormat: AV_PIX_FMT_YUV420P.rawValue) == 0)
+
+        // Negative linesize must be rejected safely (not cast to huge unsigned size_t).
+        let frame = av_frame_alloc()!
+        defer {
+            var p: UnsafeMutablePointer<AVFrame>? = frame
+            av_frame_free(&p)
+        }
+        frame.pointee.format = AV_PIX_FMT_YUV420P.rawValue
+        frame.pointee.width = 16
+        frame.pointee.height = 16
+        var dummy = [UInt8](repeating: 0x80, count: 1024)
+        dummy.withUnsafeMutableBufferPointer { buf in
+            frame.pointee.data.0 = buf.baseAddress
+            frame.pointee.data.1 = buf.baseAddress
+            frame.pointee.data.2 = buf.baseAddress
+            frame.pointee.linesize.0 = -16
+            frame.pointee.linesize.1 = 8
+            frame.pointee.linesize.2 = 8
+            #expect(converter.pixelBuffer(for: frame) == nil)
+
+            // Too-small stride must be rejected.
+            frame.pointee.linesize.0 = 4
+            #expect(converter.pixelBuffer(for: frame) == nil)
+
+            // Nil plane pointer must be rejected.
+            frame.pointee.linesize.0 = 16
+            frame.pointee.data.2 = nil
+            #expect(converter.pixelBuffer(for: frame) == nil)
+        }
+
+        // Oversized dimensions must be rejected.
+        let huge = av_frame_alloc()!
+        defer {
+            var p: UnsafeMutablePointer<AVFrame>? = huge
+            av_frame_free(&p)
+        }
+        huge.pointee.format = AV_PIX_FMT_YUV420P.rawValue
+        huge.pointee.width = 32768
+        huge.pointee.height = 32768
+        #expect(converter.pixelBuffer(for: huge) == nil)
+
+        // Odd-dimension 8-bit frame must convert cleanly without OOB write.
+        let odd = av_frame_alloc()!
+        defer {
+            var p: UnsafeMutablePointer<AVFrame>? = odd
+            av_frame_free(&p)
+        }
+        odd.pointee.format = AV_PIX_FMT_YUV420P.rawValue
+        odd.pointee.width = 17
+        odd.pointee.height = 15
+        #expect(av_frame_get_buffer(odd, 0) == 0)
+        #expect(converter.pixelBuffer(for: odd) != nil)
+    }
+
+    @Test func pixelInterleaveGuardsInvalidBitsAndShortStrides() {
+        var src = [UInt16](repeating: 0x0123, count: 32)
+        var dst = [UInt16](repeating: 0xBEEF, count: 64)
+        // Invalid bits (0 and 17) must be no-ops without UB or mutating dst.
+        pi_shift_16(&src, 32, &dst, 32, 8, 2, 0)
+        pi_shift_16(&src, 32, &dst, 32, 8, 2, 17)
+        pi_interleave_16(&src, 32, &src, 32, &dst, 64, 8, 2, 0)
+        pi_interleave_16(&src, 32, &src, 32, &dst, 64, 8, 2, 17)
+        // Too-short dstStride must be a no-op.
+        pi_shift_16(&src, 32, &dst, 4, 8, 2, 10)
+        pi_interleave_16(&src, 32, &src, 32, &dst, 16, 8, 2, 10)
+        #expect(dst.allSatisfy { $0 == 0xBEEF })
+    }
+
+    // MARK: - 6. HDRStaticMetadata Zero-Denominator Safety & Demuxer Stream Bounds
+
+    @Test func hdrStaticMetadataHandlesZeroDenominatorWithoutCrashing() {
+        var mastering = AVMasteringDisplayMetadata()
+        mastering.has_primaries = 1
+        mastering.has_luminance = 1
+        // All denominators are 0 -> av_q2d returns NaN.
+        #expect(HDRStaticMetadata.masteringDisplayBytes(mastering) == nil)
+    }
+
+    @Test func demuxerStreamRejectsOutOfRangeIndices() async throws {
+        // Minimal valid fMP4 (init + 1 fragment) served over loopback to test Demuxer.stream bounds.
+        let mp4 = MotionJPEGFragments.initSegment(width: 16, height: 16)
+            + MotionJPEGFragments.fragment(jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]), sequence: 1, start: 0, duration: 1000)
+        let server = try await HeaderCapturingServer(mode: .serveFile(mp4))
+        defer { server.stop() }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ENP-sec-demux-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let remote = try await RemoteFile.open(url: server.url, headers: [:], directory: dir, blockSize: 64 << 10, diskBudget: 0, logger: Logger(label: "test"))
+        defer { remote.close() }
+        let demuxer = try Demuxer(file: remote, token: CancellationToken(), findStreamInfo: false)
+        #expect(throws: EnhancedPlayerError.self) { _ = try demuxer.stream(-1) }
+        #expect(throws: EnhancedPlayerError.self) { _ = try demuxer.stream(demuxer.streamCount) }
+        #expect(throws: EnhancedPlayerError.self) { _ = try demuxer.stream(999) }
+    }
+}
+
+/// Minimal loopback HTTP server that records raw request heads.
+private final class HeaderCapturingServer: @unchecked Sendable {
+    enum Mode: Sendable {
+        case serveFile(Data)
+        case serveOK(Data)
+        case redirect(to: URL)
+    }
+
+    private let mode: Mode
+    private let queue = DispatchQueue(label: "test.security.server")
+    private let listener: NWListener
+    private let lock = NSLock()
+    private var heads: [String] = []
+    private var open: [NWConnection] = []
+    private(set) var url: URL!
+
+    var capturedHeads: [String] { lock.withLock { heads } }
+
+    init(mode: Mode) async throws {
+        self.mode = mode
+        listener = try NWListener(using: .tcp, on: .any)
+        listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
+        let listener = listener
+        let port = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt16, Error>) in
+            nonisolated(unsafe) var resumed = false
+            listener.stateUpdateHandler = { state in
+                guard !resumed else { return }
+                switch state {
+                case .ready:
+                    resumed = true
+                    continuation.resume(returning: listener.port!.rawValue)
+                case .failed(let error):
+                    resumed = true
+                    continuation.resume(throwing: error)
+                default:
+                    break
+                }
+            }
+            listener.start(queue: queue)
+        }
+        url = URL(string: "http://127.0.0.1:\(port)/resource")!
+    }
+
+    func stop() {
+        listener.cancel()
+        lock.withLock { open }.forEach { $0.cancel() }
+    }
+
+    private func accept(_ connection: NWConnection) {
+        lock.withLock { open.append(connection) }
+        connection.start(queue: queue)
+        receive(on: connection, buffer: Data())
+    }
+
+    private func receive(on connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            var buffer = buffer
+            if let data { buffer += data }
+            guard error == nil, !(isComplete && buffer.isEmpty) else { return connection.cancel() }
+            guard let end = buffer.range(of: Data("\r\n\r\n".utf8)) else { return self.receive(on: connection, buffer: buffer) }
+            let head = String(decoding: buffer[..<end.lowerBound], as: UTF8.self)
+            self.lock.withLock { self.heads.append(head) }
+            let reply = self.response(for: head)
+            connection.send(content: reply, isComplete: true, completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+        }
+    }
+
+    private func response(for head: String) -> Data {
+        switch mode {
+        case .redirect(let target):
+            return Data("HTTP/1.1 302 Found\r\nLocation: \(target.absoluteString)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+        case .serveOK(let body):
+            return Data("HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8) + body
+        case .serveFile(let file):
+            let line = head.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("range: bytes=") } ?? "range: bytes=0-"
+            let spec = line.dropFirst("range: bytes=".count).split(separator: "-", omittingEmptySubsequences: false)
+            let start = Int(spec.first ?? "0") ?? 0
+            let last = (spec.count > 1 ? Int(spec[1]) : nil) ?? (file.count - 1)
+            let stop = min(file.count, last + 1)
+            let body = file[start..<stop]
+            return Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes \(start)-\(stop - 1)/\(file.count)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8) + body
+        }
+    }
+}

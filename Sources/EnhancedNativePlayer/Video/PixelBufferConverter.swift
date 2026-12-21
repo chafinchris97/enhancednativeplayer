@@ -45,10 +45,18 @@ final class PixelBufferConverter {
         return sample
     }
 
+    /// Upper bound on decoded frame dimensions to prevent multi-GB IOSurface pool allocations.
+    private static let maxDimension = 16_384
+
     /// Bytes of one converted frame, for sizing how many may wait in the layer's queue.
     static func bytesPerFrame(width: Int, height: Int, pixelFormat: Int32) -> Int {
+        guard width > 0, height > 0 else { return 0 }
         let bytesPerSample = AVPixelFormat(rawValue: pixelFormat) == AV_PIX_FMT_YUV420P10LE ? 2 : 1
-        return width * height * 3 / 2 * bytesPerSample
+        let (pixels, overflow1) = width.multipliedReportingOverflow(by: height)
+        if overflow1 { return Int.max }
+        let (scaled, overflow2) = pixels.multipliedReportingOverflow(by: 3 * bytesPerSample)
+        if overflow2 { return Int.max }
+        return scaled / 2
     }
 
     func pixelBuffer(for frame: UnsafePointer<AVFrame>) -> CVPixelBuffer? {
@@ -64,43 +72,63 @@ final class PixelBufferConverter {
             ? (fullRange ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
             : (fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         let shape = Shape(width: frame.pointee.width, height: frame.pointee.height, pixelFormat: pixelFormat)
-        guard shape.width > 0, shape.height > 0, let pool = pool(for: shape) else { return nil }
-        var created: CVPixelBuffer?
-        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &created) == kCVReturnSuccess, let buffer = created else { return nil }
+        guard shape.width > 0, shape.height > 0,
+              Int(shape.width) <= Self.maxDimension, Int(shape.height) <= Self.maxDimension,
+              let pool = pool(for: shape) else { return nil }
 
-        CVPixelBufferLockBaseAddress(buffer, [])
-        let width = Int(shape.width)
-        let height = Int(shape.height)
-        let chromaWidth = (width + 1) / 2
-        let chromaHeight = (height + 1) / 2
-        let lumaOut = CVPixelBufferGetBaseAddressOfPlane(buffer, 0)!
-        let lumaStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
-        let chromaOut = CVPixelBufferGetBaseAddressOfPlane(buffer, 1)!
-        let chromaStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
         let planes = frame.pointee.data
         let strides = frame.pointee.linesize
+        guard let srcY = planes.0, let srcU = planes.1, let srcV = planes.2,
+              strides.0 > 0, strides.1 > 0, strides.2 > 0 else { return nil }
+
+        var created: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &created) == kCVReturnSuccess, let buffer = created else { return nil }
+        guard CVPixelBufferGetPlaneCount(buffer) >= 2 else { return nil }
+        guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+
+        guard let lumaOut = CVPixelBufferGetBaseAddressOfPlane(buffer, 0),
+              let chromaOut = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) else { return nil }
+
+        let bytesPerSample = tenBit ? 2 : 1
+        let lumaWidth = min(Int(shape.width), CVPixelBufferGetWidthOfPlane(buffer, 0))
+        let lumaHeight = min(Int(shape.height), CVPixelBufferGetHeightOfPlane(buffer, 0))
+        let chromaWidth = min((Int(shape.width) + 1) / 2, CVPixelBufferGetWidthOfPlane(buffer, 1))
+        let chromaHeight = min((Int(shape.height) + 1) / 2, CVPixelBufferGetHeightOfPlane(buffer, 1))
+        let lumaStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        let chromaStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
+        let srcYStride = Int(strides.0)
+        let srcUStride = Int(strides.1)
+        let srcVStride = Int(strides.2)
+
+        guard lumaWidth > 0, lumaHeight > 0, chromaWidth > 0, chromaHeight > 0,
+              srcYStride >= lumaWidth * bytesPerSample,
+              srcUStride >= chromaWidth * bytesPerSample,
+              srcVStride >= chromaWidth * bytesPerSample,
+              lumaStride >= lumaWidth * bytesPerSample,
+              chromaStride >= chromaWidth * 2 * bytesPerSample else { return nil }
+
         if tenBit {
             pi_shift_16(
-                UnsafeRawPointer(planes.0!).assumingMemoryBound(to: UInt16.self), Int(strides.0),
+                UnsafeRawPointer(srcY).assumingMemoryBound(to: UInt16.self), srcYStride,
                 lumaOut.assumingMemoryBound(to: UInt16.self), lumaStride,
-                width, height, 10
+                lumaWidth, lumaHeight, 10
             )
             pi_interleave_16(
-                UnsafeRawPointer(planes.1!).assumingMemoryBound(to: UInt16.self), Int(strides.1),
-                UnsafeRawPointer(planes.2!).assumingMemoryBound(to: UInt16.self), Int(strides.2),
+                UnsafeRawPointer(srcU).assumingMemoryBound(to: UInt16.self), srcUStride,
+                UnsafeRawPointer(srcV).assumingMemoryBound(to: UInt16.self), srcVStride,
                 chromaOut.assumingMemoryBound(to: UInt16.self), chromaStride,
                 chromaWidth, chromaHeight, 10
             )
         } else {
-            pi_copy_8(planes.0!, Int(strides.0), lumaOut.assumingMemoryBound(to: UInt8.self), lumaStride, width, height)
+            pi_copy_8(srcY, srcYStride, lumaOut.assumingMemoryBound(to: UInt8.self), lumaStride, lumaWidth, lumaHeight)
             pi_interleave_8(
-                planes.1!, Int(strides.1),
-                planes.2!, Int(strides.2),
+                srcU, srcUStride,
+                srcV, srcVStride,
                 chromaOut.assumingMemoryBound(to: UInt8.self), chromaStride,
                 chromaWidth, chromaHeight
             )
         }
-        CVPixelBufferUnlockBaseAddress(buffer, [])
         attachColor(to: buffer, frame: frame)
         return buffer
     }

@@ -61,7 +61,7 @@ final class TrickplayRendition: IFrameRendition, Sendable {
     private let prefetching = Mutex<Task<Void, Never>?>(nil)
 
     /// Nil, logged, when `trickplay` doesn't add up: playback goes ahead without thumbnails.
-    init?(_ trickplay: Trickplay, duration: Double, originSeconds: Double, headers: [String: String], logger: Logger) {
+    init?(_ trickplay: Trickplay, duration: Double, originSeconds: Double, headers: [String: String], originURL: URL? = nil, logger: Logger) {
         if let problem = trickplay.problem {
             logger.warning("Trickplay left out: \(problem)")
             return nil
@@ -73,7 +73,7 @@ final class TrickplayRendition: IFrameRendition, Sendable {
         self.originSeconds = originSeconds
         self.startTime = UInt64(Timeline.leadInMicroseconds / 1000)
         self.initSegment = MotionJPEGFragments.initSegment(width: trickplay.width, height: trickplay.height)
-        self.tiles = TrickplayTileStore(index: index, headers: headers, logger: logger)
+        self.tiles = TrickplayTileStore(index: index, headers: headers, originURL: originURL, logger: logger)
         logger.info("Trickplay: \(index.count) thumbnails of \(trickplay.width)x\(trickplay.height) every \(trickplay.interval) ms in \(trickplay.sheets.count) sheets of \(trickplay.tileWidth)x\(trickplay.tileHeight)")
     }
 
@@ -156,12 +156,14 @@ actor TrickplayTileStore {
 
     private let index: TrickplayIndex
     private let headers: [String: String]
+    private let originURL: URL?
     private let logger: Logger
     private var sheets: [Int: Sheet] = [:]
 
-    init(index: TrickplayIndex, headers: [String: String], logger: Logger) {
+    init(index: TrickplayIndex, headers: [String: String], originURL: URL? = nil, logger: Logger) {
         self.index = index
         self.headers = headers
+        self.originURL = originURL
         self.logger = logger
     }
 
@@ -184,7 +186,7 @@ actor TrickplayTileStore {
                     await cutting.value
                 }
             } catch {
-                logger.warning("Trickplay sheet \(sheet) not prefetched: \(error.localizedDescription)")
+                logger.warning("Trickplay sheet \(sheet) not prefetched: \(error.logDescription)")
             }
         }
     }
@@ -211,7 +213,7 @@ actor TrickplayTileStore {
         let trickplay = index.trickplay
         let layout = SheetLayout(columns: trickplay.tileWidth, count: index.count(ofSheet: sheet), width: trickplay.width, height: trickplay.height)
         do {
-            let data = try await Self.fetch(trickplay.sheets[sheet], headers: headers)
+            let data = try await Self.fetch(trickplay.sheets[sheet], headers: headers, originURL: originURL)
             let decoded = try await runBlocking(label: "ENP.trickplay") { try DecodedSheet(data, layout: layout) }
             sheets[sheet] = .cutting(decoded, Task { await self.cutAll(sheet, decoded, started: started) })
             return decoded
@@ -228,7 +230,7 @@ actor TrickplayTileStore {
             logger.info("Trickplay sheet \(sheet): \(stills.count) thumbnails, \(stills.reduce(0) { $0 + $1.count } / 1024) KB, in \((ContinuousClock.now - started).formatted(.units(allowed: [.milliseconds])))")
         } catch {
             sheets[sheet] = nil
-            logger.error("Trickplay sheet \(sheet): \(error.localizedDescription)")
+            logger.error("Trickplay sheet \(sheet): \(error.logDescription)")
         }
     }
 
@@ -305,13 +307,17 @@ actor TrickplayTileStore {
         return smallest!
     }
 
-    private static func fetch(_ url: URL, headers: [String: String]) async throws -> Data {
-        var request = URLRequest(url: url)
-        for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
-        let (data, response) = try await URLSession.shared.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw EnhancedPlayerError.http(status: http.statusCode, url: url)
+    private static let maxSheetBytes = 32 << 20
+
+    private static func fetch(_ url: URL, headers: [String: String], originURL: URL?) async throws -> Data {
+        do {
+            return try await AuxiliaryHTTP.fetch(url, headers: headers, originURL: originURL, maxBytes: maxSheetBytes)
+        } catch AuxiliaryHTTP.FetchError.httpStatus(let status) {
+            throw EnhancedPlayerError.http(status: status, url: url)
+        } catch AuxiliaryHTTP.FetchError.responseTooLarge {
+            throw EnhancedPlayerError.network("trickplay sheet exceeds \(maxSheetBytes >> 20) MB")
+        } catch AuxiliaryHTTP.FetchError.unsupportedScheme {
+            throw EnhancedPlayerError.network("unsupported URL scheme")
         }
-        return data
     }
 }

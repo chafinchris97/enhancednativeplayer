@@ -18,12 +18,16 @@ struct HDRStaticMetadata: Sendable, Equatable {
     /// Nil when the stream carries neither.
     init?(_ par: UnsafeMutablePointer<AVCodecParameters>) {
         var mastering: AVMasteringDisplayMetadata?
-        if let side = par.codedSideData(AV_PKT_DATA_MASTERING_DISPLAY_METADATA), side.pointee.size >= MemoryLayout<AVMasteringDisplayMetadata>.size {
-            mastering = UnsafeRawPointer(side.pointee.data).loadUnaligned(as: AVMasteringDisplayMetadata.self)
+        if let side = par.codedSideData(AV_PKT_DATA_MASTERING_DISPLAY_METADATA),
+           let data = side.pointee.data,
+           side.pointee.size >= MemoryLayout<AVMasteringDisplayMetadata>.size {
+            mastering = UnsafeRawPointer(data).loadUnaligned(as: AVMasteringDisplayMetadata.self)
         }
         var light: AVContentLightMetadata?
-        if let side = par.codedSideData(AV_PKT_DATA_CONTENT_LIGHT_LEVEL), side.pointee.size >= MemoryLayout<AVContentLightMetadata>.size {
-            light = UnsafeRawPointer(side.pointee.data).loadUnaligned(as: AVContentLightMetadata.self)
+        if let side = par.codedSideData(AV_PKT_DATA_CONTENT_LIGHT_LEVEL),
+           let data = side.pointee.data,
+           side.pointee.size >= MemoryLayout<AVContentLightMetadata>.size {
+            light = UnsafeRawPointer(data).loadUnaligned(as: AVContentLightMetadata.self)
         }
         self.init(mastering: mastering, light: light)
     }
@@ -41,10 +45,21 @@ struct HDRStaticMetadata: Sendable, Equatable {
         let p = metadata.display_primaries
         // FFmpeg keeps red, green, blue; the SEI order is green, blue, red.
         let chromaticities = [p.1.0, p.1.1, p.2.0, p.2.1, p.0.0, p.0.1, metadata.white_point.0, metadata.white_point.1]
+        func clampedInt(_ rational: AVRational, scale: Double, maxValue: Double) -> Int? {
+            guard rational.den != 0 else { return nil }
+            let scaled = (av_q2d(rational) * scale).rounded()
+            guard scaled.isFinite else { return nil }
+            return Int(min(max(scaled, 0), maxValue))
+        }
         var bytes: [UInt8] = []
-        for value in chromaticities { bytes += bigEndian(UInt16(clamping: Int((av_q2d(value) * 50_000).rounded()))) }
-        bytes += bigEndian(UInt32(clamping: Int((av_q2d(metadata.max_luminance) * 10_000).rounded())))
-        bytes += bigEndian(UInt32(clamping: Int((av_q2d(metadata.min_luminance) * 10_000).rounded())))
+        for value in chromaticities {
+            guard let scaled = clampedInt(value, scale: 50_000, maxValue: Double(UInt16.max)) else { return nil }
+            bytes += bigEndian(UInt16(scaled))
+        }
+        guard let maxLum = clampedInt(metadata.max_luminance, scale: 10_000, maxValue: Double(UInt32.max)),
+              let minLum = clampedInt(metadata.min_luminance, scale: 10_000, maxValue: Double(UInt32.max)) else { return nil }
+        bytes += bigEndian(UInt32(maxLum))
+        bytes += bigEndian(UInt32(minLum))
         return bytes
     }
 

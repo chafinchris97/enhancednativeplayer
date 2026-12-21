@@ -83,7 +83,7 @@ enum ASSFontReader {
         let demuxer = try Demuxer(file: file, token: token, findStreamInfo: false, role: .subtitles)
         var fonts: [ASSFont] = []
         for index in 0..<demuxer.streamCount {
-            let stream = demuxer.stream(index)
+            let stream = try demuxer.stream(index)
             let par = stream.codecpar
             guard par.pointee.codec_type == AVMEDIA_TYPE_ATTACHMENT, par.pointee.extradata_size > 0 else { continue }
             let name = stream.metadata("filename") ?? "attachment\(index)"

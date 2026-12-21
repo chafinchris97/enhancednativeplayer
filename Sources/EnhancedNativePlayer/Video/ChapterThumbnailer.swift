@@ -176,7 +176,8 @@ final class ChapterThumbnailer {
             return nil
         }
         defer { packet.unref() }
-        let codecParams = UnsafePointer(demuxer.stream(streamIndex).pointee.codecpar)
+        guard let stream = try? demuxer.stream(streamIndex) else { return nil }
+        let codecParams = UnsafePointer(stream.pointee.codecpar)
         return decoder.decodeAndMeasure(packet, codecParameters: codecParams)
     }
 }

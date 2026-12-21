@@ -62,7 +62,7 @@ struct PlaylistBuilder: Sendable {
             var attributes = [
                 "TYPE=AUDIO",
                 "GROUP-ID=\"\(Self.audioGroup)\"",
-                "NAME=\"\(names[track.index])\"",
+                "NAME=\"\(Self.sanitizeQuotedAttribute(names[track.index]))\"",
             ]
             attributes.append("CHANNELS=\"\(track.isAtmos && track.delivery == .copy ? "16/JOC" : String(track.deliveredChannels))\"")
             attributes.append("URI=\"audio_\(track.index).m3u8\"")
@@ -77,8 +77,8 @@ struct PlaylistBuilder: Sendable {
             var attributes = [
                 "TYPE=SUBTITLES",
                 "GROUP-ID=\"\(Self.subtitleGroup)\"",
-                "NAME=\"\(subtitleNames[track.index])\"",
-                "LANGUAGE=\"\(subtitleLanguages[track.index])\"",
+                "NAME=\"\(Self.sanitizeQuotedAttribute(subtitleNames[track.index]))\"",
+                "LANGUAGE=\"\(Self.sanitizeQuotedAttribute(subtitleLanguages[track.index]))\"",
             ]
             // AVPlayer turns a DEFAULT rendition on only if it may also autoselect it. The
             // others stay out of automatic selection.
@@ -226,7 +226,7 @@ struct PlaylistBuilder: Sendable {
     func subtitleNames() -> [String] {
         var counts: [String: Int] = [:]
         return media.subtitles.map { track in
-            let language = track.language.flatMap(Languages.displayName) ?? "Unknown"
+            let language = track.language.flatMap(Languages.displayName).map(Self.sanitizeQuotedAttribute) ?? "Unknown"
             let base = track.isForced ? "\(language) (Forced)" : language
             let count = counts[base, default: 0] + 1
             counts[base] = count
@@ -261,15 +261,39 @@ struct PlaylistBuilder: Sendable {
         Locale.LanguageCode.isoLanguageCodes.map(\.identifier) + Locale.availableIdentifiers.map { Locale(identifier: $0).identifier(.bcp47) }
     ))
 
+    /// Strips CR/LF, Unicode line separators, and control characters, and replaces `"` so
+    /// untrusted container metadata cannot break out of an RFC 8216 quoted-string attribute.
+    static func sanitizeQuotedAttribute(_ value: String) -> String {
+        var out = ""
+        out.reserveCapacity(value.count)
+        var lastWasSpace = false
+        for scalar in value.unicodeScalars {
+            let v = scalar.value
+            if scalar == "\"" {
+                out.append("'")
+                lastWasSpace = false
+            } else if v <= 0x1F || v == 0x7F || v == 0x85 || v == 0x2028 || v == 0x2029 {
+                if !lastWasSpace {
+                    out.append(" ")
+                    lastWasSpace = true
+                }
+            } else {
+                out.unicodeScalars.append(scalar)
+                lastWasSpace = scalar == " "
+            }
+        }
+        return out.trimmingCharacters(in: .whitespaces)
+    }
+
     private func uniqueNames(_ tracks: [(language: String?, title: String?, codec: String)]) -> [String] {
         var seen: [String: Int] = [:]
         return tracks.map { track in
-            var parts = [track.language.flatMap(Languages.displayName) ?? "Unknown"]
-            if let title = track.title?.trimmingCharacters(in: .whitespaces), !title.isEmpty {
+            var parts = [track.language.flatMap(Languages.displayName).map(Self.sanitizeQuotedAttribute) ?? "Unknown"]
+            if let title = track.title.map(Self.sanitizeQuotedAttribute), !title.isEmpty {
                 parts.append(title)
             }
-            parts.append(track.codec)
-            var name = parts.joined(separator: " - ").replacingOccurrences(of: "\"", with: "'")
+            parts.append(Self.sanitizeQuotedAttribute(track.codec))
+            var name = parts.joined(separator: " - ")
             let count = seen[name, default: 0]
             seen[name] = count + 1
             if count > 0 { name += " (\(count + 1))" }

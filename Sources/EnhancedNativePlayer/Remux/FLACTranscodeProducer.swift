@@ -76,7 +76,7 @@ struct FLACTranscodeProducer: SegmentProducer {
         let start = run.startSegment
         let plan = context.plan
         let demuxer = try openAudioDemuxer(context: context, track: track, start: start, token: run.token)
-        let input = demuxer.stream(track.streamIndex)
+        let input = try demuxer.stream(track.streamIndex)
         let format = try FLACFormat(track: track, stream: input)
 
         var encoder: UnsafeMutablePointer<AVCodecContext>? = try format.makeEncoder()

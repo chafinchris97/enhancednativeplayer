@@ -22,7 +22,7 @@ struct VideoProducer: SegmentProducer {
         let usesDTS = media.keyframes.usesDecodeTimestamps
 
         let demuxer = try Demuxer(file: context.file, token: run.token, findStreamInfo: false, role: .playback)
-        let input = demuxer.stream(video.streamIndex)
+        let input = try demuxer.stream(video.streamIndex)
         var collector = pgs.flatMap { PGSCollector(store: $0, context: context) }
         var textCollector = textSubtitles.flatMap { TextSubtitleCollector(store: $0, context: context) }
         var keep: Set<Int32> = [video.streamIndex]

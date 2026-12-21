@@ -528,14 +528,12 @@ public final class EnhancedPlayer {
     private func loadArtwork(_ artwork: Artwork) {
         guard case .url(let url) = artwork, artworkCache[artwork] == nil, artworkLoads[artwork] == nil, !failedArtwork.contains(artwork) else { return }
         let headers = configuration.httpHeaders.merging(currentMedia?.headers ?? [:]) { _, media in media }
+        let mediaURL = currentMedia?.url
         artworkLoads[artwork] = Task { [weak self] in
-            var request = URLRequest(url: url, timeoutInterval: 15)
-            for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
             let result: Data?
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
-                let ok = (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? true
-                result = ok && !data.isEmpty ? data : nil
+                let data = try await AuxiliaryHTTP.fetch(url, headers: headers, originURL: mediaURL, maxBytes: 16 << 20, timeout: 15)
+                result = data.isEmpty ? nil : data
             } catch {
                 result = nil
             }
@@ -545,7 +543,7 @@ public final class EnhancedPlayer {
                 self.artworkCache[artwork] = result
             } else {
                 // Without the query, which can carry a token.
-                log(.player).warning("Artwork not loaded: \(url.host ?? "")\(url.path)")
+                log(.player).warning("Artwork not loaded: \(url.redactedForLog)")
                 self.failedArtwork.insert(artwork)
             }
             if let item = self.item { self.applyPresentation(to: item) }
@@ -622,7 +620,7 @@ public final class EnhancedPlayer {
                 self.activateAudioSession()
                 self.begin(session, master: session.masterPlaylistURL)
             } catch {
-                if !(error is CancellationError) { logger.category(.player).error("Playback did not start: \(error)") }
+                if !(error is CancellationError) { logger.category(.player).error("Playback did not start: \(error.logDescription)") }
                 guard let self, !Task.isCancelled, !(error is CancellationError) else { return }
                 self.fail(error)
                 self.failWaiters(error) { $0 == generation }

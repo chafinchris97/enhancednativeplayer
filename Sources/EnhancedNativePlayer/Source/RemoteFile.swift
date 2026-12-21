@@ -821,7 +821,7 @@ final class RemoteFile: @unchecked Sendable {
         }
         let reusing = fetch.idle
         fetch.idle = nil
-        let connection = RangeConnection(url: target, headers: headers, offset: offset, end: end, reusing: reusing, queue: queue)
+        let connection = RangeConnection(url: target, originURL: url, headers: headers, offset: offset, end: end, reusing: reusing, queue: queue)
         fetch.connection = connection
         fetch.connecting = true
         fetch.partial = Data()
@@ -1375,7 +1375,7 @@ final class SmallRangeFetcher: @unchecked Sendable {
             throw EnhancedPlayerError.cancelled
         }
 
-        let connection = RangeConnection(url: url, headers: headers, offset: offset, end: end, reusing: reused, timeout: Self.requestTimeout, queue: queue)
+        let connection = RangeConnection(url: url, originURL: file.url, headers: headers, offset: offset, end: end, reusing: reused, timeout: Self.requestTimeout, queue: queue)
         let installed: Bool = lock.withLock {
             guard !closed else { return false }
             active = connection

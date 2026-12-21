@@ -163,11 +163,23 @@ final class Demuxer {
 
     var formatContext: UnsafeMutablePointer<AVFormatContext> { context! }
 
-    func stream(_ index: Int32) -> UnsafeMutablePointer<AVStream> {
-        formatContext.pointee.streams[Int(index)]!
+    func stream(_ index: Int32) throws -> UnsafeMutablePointer<AVStream> {
+        let count = streamCount
+        guard index >= 0, index < count,
+              let streams = formatContext.pointee.streams,
+              let stream = streams[Int(index)] else {
+            throw EnhancedPlayerError.ffmpeg(
+                operation: "stream(\(index))",
+                code: -EINVAL,
+                message: "stream index \(index) out of range (stream count \(count))"
+            )
+        }
+        return stream
     }
 
-    var streamCount: Int32 { Int32(formatContext.pointee.nb_streams) }
+    var streamCount: Int32 {
+        Int32(min(formatContext.pointee.nb_streams, UInt32(Int32.max)))
+    }
 
     /// Switches the active cancellation token for a `SmallRangeCursor`-backed demuxer between jobs.
     func setSmallRangeToken(_ token: CancellationToken) {
@@ -177,7 +189,9 @@ final class Demuxer {
     /// Tells the demuxer to drop every stream but `keep`, which skips their payload parsing.
     func discardAll(except keep: Set<Int32>) {
         for index in 0..<streamCount {
-            stream(index).pointee.discard = keep.contains(index) ? AVDISCARD_DEFAULT : AVDISCARD_ALL
+            if let stream = try? stream(index) {
+                stream.pointee.discard = keep.contains(index) ? AVDISCARD_DEFAULT : AVDISCARD_ALL
+            }
         }
     }
 
