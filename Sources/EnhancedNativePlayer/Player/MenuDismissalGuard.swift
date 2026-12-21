@@ -1,45 +1,31 @@
-/// Tracks whether `AVPlayerViewController`'s playback UI is open on tvOS and decides whether
-/// a Menu (Back) press that AVKit failed to handle should be absorbed instead of leaving the
-/// player.
+/// Tracks `AVPlayerViewController`'s transport bar visibility on tvOS and decides whether a
+/// Menu (Back) press that AVKit did not handle should be absorbed instead of leaving the player.
 ///
 /// When `AVPlayerViewController` is embedded in a container view controller (as
-/// `EnhancedPlayerView` does), AVKit has two failure modes:
-///
-/// 1. `AVPlayerViewController` is neither the directly presented view controller nor the
-///    navigation controller's top view controller, so its own dismissal recognizer stays off
-///    and never orders AVKit's control-closing recognizers ahead of the enclosing
-///    `NavigationStack`, sheet or full-screen cover's Menu recognizer.
-/// 2. After navigating submenus (for example, pausing while a context menu is open, or focus
-///    landing outside the controls view on dismissal), AVKit can decline to handle Menu even
-///    while the transport bar is still on screen.
-///
-/// A Menu recognizer on the host view sits between AVKit's recognizers and the enclosing
-/// presentation's Menu recognizer: it yields to every Menu recognizer inside the player, and
-/// absorbs the press when none of them handles it while the playback UI is open.
+/// `EnhancedPlayerView` does), AVKit's own dismissal recognizer stays off, so nothing orders
+/// AVKit's control-closing recognizers ahead of an enclosing `NavigationStack`, sheet or
+/// full-screen presentation's Menu recognizer. A Menu guard recognizer on `PlayerHostViewController`
+/// sits between AVKit's single-tap Menu recognizers and strict ancestor Menu recognizers:
+/// - While a presented overlay or the transport bar is visible (playing or paused), it yields
+///   to AVKit's own recognizers first and absorbs any unhandled Menu press instead of leaving
+///   playback.
+/// - Once a hide transition begins, `isTransportBarVisible` clears immediately so pressing Back
+///   as the UI closes exits playback cleanly without locking during the fade-out animation.
 struct MenuDismissalGuard: Sendable {
     private(set) var isTransportBarVisible = false
-    private var transitionID = 0
 
-    /// Records the start of a transport bar visibility transition. Returns a token to pass to
-    /// `finishTransportBarTransition(_:visible:)` when the transition animation finishes.
-    @discardableResult
-    mutating func beginTransportBarTransition(visible: Bool) -> Int {
-        transitionID += 1
-        if visible {
-            isTransportBarVisible = true
-        }
-        return transitionID
-    }
-
-    /// Completes the transport bar visibility transition identified by `token`. Stale tokens
-    /// from transitions superseded by a newer one are ignored.
-    mutating func finishTransportBarTransition(_ token: Int, visible: Bool) {
-        guard token == transitionID else { return }
+    /// Records the start of a transport bar visibility transition.
+    mutating func beginTransportBarTransition(visible: Bool) {
         isTransportBarVisible = visible
     }
 
-    /// Whether a Menu press that AVKit did not handle should be absorbed instead of reaching
-    /// the enclosing presentation.
+    /// Resets transient transport bar state when the host view leaves the screen.
+    mutating func reset() {
+        isTransportBarVisible = false
+    }
+
+    /// Whether a Menu press that AVKit did not handle should be absorbed instead of leaving the
+    /// player.
     func shouldAbsorbMenuPress(hasPresentedOverlay: Bool) -> Bool {
         hasPresentedOverlay || isTransportBarVisible
     }

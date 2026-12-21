@@ -592,6 +592,10 @@ public final class EnhancedPlayer {
     ) {
         log(.player).info("Prevented leaving player on Menu via \(source) while UI was open (overlay: \(hasPresentedOverlay), transport bar: \(transportBarVisible), focused: \(focused))")
     }
+
+    func logFallbackMenuDismissal(kind: String, focused: String) {
+        log(.player).info("Dismissed player via responder fallback (\(kind)) on Menu (focused: \(focused))")
+    }
     #endif
 
     // MARK: Session

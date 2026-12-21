@@ -8,7 +8,7 @@ struct MenuDismissalGuardTests {
         #expect(!guardState.shouldAbsorbMenuPress(hasPresentedOverlay: false))
     }
 
-    @Test func absorbsWheneverTransportBarIsVisible() {
+    @Test func absorbsWhileTransportBarIsVisible() {
         var guardState = MenuDismissalGuard()
         guardState.beginTransportBarTransition(visible: true)
 
@@ -16,34 +16,27 @@ struct MenuDismissalGuardTests {
         #expect(guardState.shouldAbsorbMenuPress(hasPresentedOverlay: false))
     }
 
-    @Test func staysOpenDuringHideAnimationUntilCompletion() {
+    @Test func stopsAbsorbingImmediatelyWhenHideStarts() {
         var guardState = MenuDismissalGuard()
         guardState.beginTransportBarTransition(visible: true)
-        let hideToken = guardState.beginTransportBarTransition(visible: false)
+        guardState.beginTransportBarTransition(visible: false)
 
-        #expect(guardState.isTransportBarVisible)
-        #expect(guardState.shouldAbsorbMenuPress(hasPresentedOverlay: false))
-
-        guardState.finishTransportBarTransition(hideToken, visible: false)
         #expect(!guardState.isTransportBarVisible)
         #expect(!guardState.shouldAbsorbMenuPress(hasPresentedOverlay: false))
     }
 
-    @Test func ignoresStaleHideCompletionWhenBarShowsAgain() {
-        var guardState = MenuDismissalGuard()
-        guardState.beginTransportBarTransition(visible: true)
-        let hideToken = guardState.beginTransportBarTransition(visible: false)
-        guardState.beginTransportBarTransition(visible: true)
-
-        // The earlier hide animation finishes after a newer show started.
-        guardState.finishTransportBarTransition(hideToken, visible: false)
-        #expect(guardState.isTransportBarVisible)
-        #expect(guardState.shouldAbsorbMenuPress(hasPresentedOverlay: false))
-    }
-
-    @Test func absorbsWhenPresentedOverlayIsOpenEvenIfTransportBarIsHidden() {
+    @Test func alwaysAbsorbsWhilePresentedOverlayIsOpen() {
         let guardState = MenuDismissalGuard()
         #expect(!guardState.isTransportBarVisible)
         #expect(guardState.shouldAbsorbMenuPress(hasPresentedOverlay: true))
+    }
+
+    @Test func resetClearsVisibilityState() {
+        var guardState = MenuDismissalGuard()
+        guardState.beginTransportBarTransition(visible: true)
+        guardState.reset()
+
+        #expect(!guardState.isTransportBarVisible)
+        #expect(!guardState.shouldAbsorbMenuPress(hasPresentedOverlay: false))
     }
 }

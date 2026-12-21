@@ -59,7 +59,9 @@ final class PlayerHostViewController: UIViewController {
     private var menuGuard = MenuDismissalGuard()
     private let menuGuardRecognizer = UITapGestureRecognizer()
     private var isGuardingMenuResponderPress = false
+    private var isSwallowingMenuResponderPress = false
     private var didGuardCurrentMenuPress = false
+    private var isLeaving = false
     #endif
 
     init(player: EnhancedPlayer) {
@@ -107,34 +109,107 @@ final class PlayerHostViewController: UIViewController {
         menuGuard.shouldAbsorbMenuPress(hasPresentedOverlay: activePresentedOverlay != nil)
     }
 
+    private var focusedItemDescription: String {
+        let focusedItem = view.window?.windowScene?.focusSystem?.focusedItem
+        if let focusedView = focusedItem as? UIView {
+            let inPlayer = focusedView.isDescendant(of: playerViewController.view)
+            return "\(type(of: focusedView))(inPlayer: \(inPlayer))"
+        }
+        if let focusedItem {
+            return "\(type(of: focusedItem))(inPlayer: false)"
+        }
+        return "nil"
+    }
+
+    /// Whether focus is missing or parked on our host/enclosing container rather than inside
+    /// `playerViewController` or a sibling overlay (such as a context menu or alert).
+    private func shouldRestoreFocusToPlayer(focusedItem: (any UIFocusItem)?) -> Bool {
+        guard let focusedItem else { return true }
+        guard let focusedView = focusedItem as? UIView else { return false }
+        if focusedView.isDescendant(of: playerViewController.view) { return false }
+        return view.isDescendant(of: focusedView)
+    }
+
+    private func restoreFocusToPlayerIfNeeded(synchronously: Bool) {
+        guard !isLeaving,
+              !isBeingDismissed,
+              !isMovingFromParent,
+              activePresentedOverlay == nil,
+              let focusSystem = view.window?.windowScene?.focusSystem,
+              shouldRestoreFocusToPlayer(focusedItem: focusSystem.focusedItem)
+        else { return }
+        focusSystem.requestFocusUpdate(to: playerViewController)
+        if synchronously {
+            focusSystem.updateFocusIfNeeded()
+        }
+    }
+
+    override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
+        super.didUpdateFocus(in: context, with: coordinator)
+        guard !isLeaving,
+              activePresentedOverlay == nil,
+              view.window != nil,
+              shouldRestoreFocusToPlayer(focusedItem: context.nextFocusedItem)
+        else { return }
+        restoreFocusToPlayerIfNeeded(synchronously: false)
+    }
+
     private func absorbMenuPress(via source: String) {
         let overlay = activePresentedOverlay
         let hasPresentedOverlay = overlay != nil
-        let focusedItem = view.window?.windowScene?.focusSystem?.focusedItem
-        let focusedDescription: String
-        if let focusedView = focusedItem as? UIView {
-            let inPlayer = focusedView.isDescendant(of: playerViewController.view)
-            focusedDescription = "\(type(of: focusedView))(inPlayer: \(inPlayer))"
-        } else if let focusedItem {
-            focusedDescription = "\(type(of: focusedItem))(inPlayer: false)"
-        } else {
-            focusedDescription = "nil"
-        }
         player.logGuardedMenuPress(
             hasPresentedOverlay: hasPresentedOverlay,
             transportBarVisible: menuGuard.isTransportBarVisible,
-            focused: focusedDescription,
+            focused: focusedItemDescription,
             source: source
         )
         if let overlay {
             if !overlay.isBeingDismissed {
                 overlay.presentingViewController?.dismiss(animated: true)
             }
+        } else if let focusSystem = view.window?.windowScene?.focusSystem {
+            // Defer focus recovery into `playerViewController` so we don't mutate focus
+            // mid-event-dispatch. Unlike `playerViewController.setNeedsFocusUpdate()`,
+            // `requestFocusUpdate(to:)` still works when focus has dropped to `nil` or
+            // an enclosing container.
+            focusSystem.requestFocusUpdate(to: playerViewController)
         } else {
-            // Defer focus recovery inside `playerViewController` so we don't mutate focus
-            // mid-event-dispatch or pull focus out to `window.rootViewController`.
             playerViewController.setNeedsFocusUpdate()
         }
+    }
+
+    private var canDismissEnclosingPresentation: Bool {
+        if let navigationController, navigationController.viewControllers.count > 1 {
+            return true
+        }
+        return presentingViewController != nil
+    }
+
+    /// Dismisses an enclosing navigation push or modal presentation when a `.menu` press reaches
+    /// `pressesEnded` unhandled by any gesture recognizer, preventing it from walking up to
+    /// `UIApplication.pressesEnded` and exiting the entire app to the Home Screen.
+    private func dismissEnclosingPresentationIfPossible() -> Bool {
+        if let navigationController, navigationController.viewControllers.count > 1 {
+            if !isLeaving && navigationController.transitionCoordinator == nil {
+                player.logFallbackMenuDismissal(
+                    kind: "navigationPop",
+                    focused: focusedItemDescription
+                )
+                navigationController.popViewController(animated: true)
+            }
+            return true
+        }
+        if let presenter = presentingViewController {
+            if !isLeaving && presenter.presentedViewController?.isBeingDismissed != true {
+                player.logFallbackMenuDismissal(
+                    kind: "modalDismiss",
+                    focused: focusedItemDescription
+                )
+                presenter.dismiss(animated: true)
+            }
+            return true
+        }
+        return false
     }
 
     @objc private func handleGuardedMenuPress() {
@@ -149,17 +224,38 @@ final class PlayerHostViewController: UIViewController {
             super.pressesBegan(presses, with: event)
             return
         }
-        if shouldAbsorbMenuPress {
-            isGuardingMenuResponderPress = true
+        let absorb = shouldAbsorbMenuPress
+        if absorb || canDismissEnclosingPresentation {
+            isGuardingMenuResponderPress = absorb
+            isSwallowingMenuResponderPress = true
             didGuardCurrentMenuPress = false
+            // Swallow `.menu` at `pressesBegan` whenever we can dismiss or absorb it.
+            // UIKit's responder chain deliverer records every responder that receives
+            // `pressesBegan` and later delivers `pressesEnded` directly to each of them;
+            // if `.menu` reaches `UIApplication.pressesBegan`, UIKit will invoke
+            // `UIApplication.pressesEnded` and exit the app even when we swallow
+            // `pressesEnded` and dismiss the modal here.
             let otherPresses = presses.subtracting(menuPresses)
             if !otherPresses.isEmpty {
                 super.pressesBegan(otherPresses, with: event)
             }
         } else {
             isGuardingMenuResponderPress = false
+            isSwallowingMenuResponderPress = false
             didGuardCurrentMenuPress = false
             super.pressesBegan(presses, with: event)
+        }
+    }
+
+    override func pressesChanged(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let menuPresses = presses.filter { $0.type == .menu }
+        guard !menuPresses.isEmpty, isSwallowingMenuResponderPress else {
+            super.pressesChanged(presses, with: event)
+            return
+        }
+        let otherPresses = presses.subtracting(menuPresses)
+        if !otherPresses.isEmpty {
+            super.pressesChanged(otherPresses, with: event)
         }
     }
 
@@ -169,10 +265,14 @@ final class PlayerHostViewController: UIViewController {
             super.pressesEnded(presses, with: event)
             return
         }
-        if isGuardingMenuResponderPress || shouldAbsorbMenuPress {
-            let alreadyHandled = didGuardCurrentMenuPress
-            isGuardingMenuResponderPress = false
-            didGuardCurrentMenuPress = false
+        let wasGuarding = isGuardingMenuResponderPress
+        let wasSwallowing = isSwallowingMenuResponderPress
+        let alreadyHandled = didGuardCurrentMenuPress
+        isGuardingMenuResponderPress = false
+        isSwallowingMenuResponderPress = false
+        didGuardCurrentMenuPress = false
+
+        if wasGuarding || shouldAbsorbMenuPress {
             if !alreadyHandled {
                 absorbMenuPress(via: "responder")
             }
@@ -181,8 +281,12 @@ final class PlayerHostViewController: UIViewController {
             if !otherPresses.isEmpty {
                 super.pressesEnded(otherPresses, with: event)
             }
+        } else if dismissEnclosingPresentationIfPossible() || wasSwallowing {
+            let otherPresses = presses.subtracting(menuPresses)
+            if !otherPresses.isEmpty {
+                super.pressesEnded(otherPresses, with: event)
+            }
         } else {
-            didGuardCurrentMenuPress = false
             super.pressesEnded(presses, with: event)
         }
     }
@@ -193,10 +297,11 @@ final class PlayerHostViewController: UIViewController {
             super.pressesCancelled(presses, with: event)
             return
         }
-        let wasGuarding = isGuardingMenuResponderPress
+        let wasSwallowing = isSwallowingMenuResponderPress
         isGuardingMenuResponderPress = false
+        isSwallowingMenuResponderPress = false
         didGuardCurrentMenuPress = false
-        if wasGuarding {
+        if wasSwallowing {
             let otherPresses = presses.subtracting(menuPresses)
             if !otherPresses.isEmpty {
                 super.pressesCancelled(otherPresses, with: event)
@@ -207,10 +312,20 @@ final class PlayerHostViewController: UIViewController {
     }
     #endif
 
+    #if os(tvOS)
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        isLeaving = false
+    }
+    #endif
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         // The display manager belongs to the window, which viewDidLoad does not have yet.
         player.attach(self)
+        #if os(tvOS)
+        restoreFocusToPlayerIfNeeded(synchronously: false)
+        #endif
     }
 
     /// Leaving starts here, while the view is still on screen. SwiftUI's navigation stack
@@ -220,7 +335,12 @@ final class PlayerHostViewController: UIViewController {
         super.viewWillDisappear(animated)
         #if os(tvOS)
         isGuardingMenuResponderPress = false
+        isSwallowingMenuResponderPress = false
         didGuardCurrentMenuPress = false
+        if activePresentedOverlay == nil {
+            isLeaving = true
+            menuGuard.reset()
+        }
         #endif
         player.willLeave(self)
     }
@@ -251,11 +371,17 @@ extension PlayerHostViewController: @preconcurrency AVPlayerViewControllerDelega
         willTransitionToVisibilityOfTransportBar visible: Bool,
         with coordinator: any AVPlayerViewControllerAnimationCoordinator
     ) {
-        let token = menuGuard.beginTransportBarTransition(visible: visible)
+        menuGuard.beginTransportBarTransition(visible: visible)
         if !visible {
             coordinator.addCoordinatedAnimations(nil) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.menuGuard.finishTransportBarTransition(token, visible: false)
+                    guard let self else { return }
+                    if !self.menuGuard.isTransportBarVisible {
+                        // Hiding the transport bar removes focus from its buttons; recover focus
+                        // synchronously so an immediate Back press stays inside the player's
+                        // presentation instead of falling through to `UIApplication`.
+                        self.restoreFocusToPlayerIfNeeded(synchronously: true)
+                    }
                 }
             }
         }
@@ -264,6 +390,13 @@ extension PlayerHostViewController: @preconcurrency AVPlayerViewControllerDelega
 
 extension PlayerHostViewController: UIGestureRecognizerDelegate {
     private static let menuPressType = NSNumber(value: UIPress.PressType.menu.rawValue)
+
+    private func isSingleTapMenuRecognizer(_ recognizer: UIGestureRecognizer) -> Bool {
+        guard let tap = recognizer as? UITapGestureRecognizer,
+              tap.numberOfTapsRequired == 1
+        else { return false }
+        return tap.allowedPressTypes == [Self.menuPressType]
+    }
 
     private func isSinglePressMenuRecognizer(_ recognizer: UIGestureRecognizer) -> Bool {
         guard !(recognizer is UILongPressGestureRecognizer),
@@ -280,9 +413,9 @@ extension PlayerHostViewController: UIGestureRecognizerDelegate {
         return shouldAbsorbMenuPress
     }
 
-    /// Yield to every single-press Menu recognizer inside `playerViewController` so AVKit
-    /// closes submenus, toolbars, info panels and the transport bar normally; only catch the
-    /// press if AVKit leaves it unhandled while the UI is open.
+    /// Yield to every single-tap Menu recognizer inside `playerViewController` while the
+    /// playback UI is open so AVKit always gets first shot at closing submenus, toolbars,
+    /// info panels, scrubs and the transport bar without waiting on non-tap recognizers.
     func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer
@@ -290,17 +423,17 @@ extension PlayerHostViewController: UIGestureRecognizerDelegate {
         guard gestureRecognizer === menuGuardRecognizer,
               otherGestureRecognizer !== gestureRecognizer,
               shouldAbsorbMenuPress,
-              isSinglePressMenuRecognizer(otherGestureRecognizer),
+              isSingleTapMenuRecognizer(otherGestureRecognizer),
               let otherView = otherGestureRecognizer.view
         else { return false }
         return otherView.isDescendant(of: playerViewController.view)
     }
 
-    /// Hold back only strict ancestor Menu recognizers (such as an enclosing `NavigationStack`,
+    /// Hold back strict ancestor Menu recognizers (such as an enclosing `NavigationStack`,
     /// sheet, full-screen cover or SwiftUI `.onExitCommand`) while the player UI is open.
-    /// Matching strict ancestors avoids interfering with presented overlays, context menus or
-    /// sibling views, and returning `false` when the UI is closed keeps continuous recognizers
-    /// like SwiftUI's `UIKitGestureRecognizer` completely unobstructed.
+    /// Returning `false` as soon as the UI starts hiding keeps continuous recognizers like
+    /// SwiftUI's `UIKitGestureRecognizer` unobstructed and lets immediate Back presses exit
+    /// playback cleanly.
     func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
         shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
