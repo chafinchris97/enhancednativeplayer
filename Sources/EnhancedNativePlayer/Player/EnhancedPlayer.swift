@@ -105,7 +105,14 @@ public final class EnhancedPlayer {
     /// App, thermal and audio session events, observed while a session runs.
     @ObservationIgnored private var sessionObservers: [NSObjectProtocol] = []
     /// For `deinit`, which can't reach the main actor's state.
+    private struct ObserverCleanupState: @unchecked Sendable {
+        var sessionObservers: [NSObjectProtocol] = []
+        var itemObservers: [NSObjectProtocol] = []
+        var timeObserver: Any?
+        var avPlayer: AVPlayer?
+    }
     private let sessionForCleanup = Mutex<EnhancedPlaybackSession?>(nil)
+    @ObservationIgnored private let observerCleanup = Mutex(ObserverCleanupState())
 
     @ObservationIgnored private weak var host: PlayerHostViewController?
     @ObservationIgnored private var session: EnhancedPlaybackSession?
@@ -113,8 +120,8 @@ public final class EnhancedPlayer {
     @ObservationIgnored private var item: AVPlayerItem?
     /// Counts loads, so an awaited load answers for its own media only.
     @ObservationIgnored private var loadGeneration = 0
-    /// Awaited loads, answered when their file opens or fails to.
-    @ObservationIgnored private var openWaiters: [UUID: (generation: Int, continuation: CheckedContinuation<Void, any Error>)] = [:]
+    /// Awaited loads, answered when their file opens or fails to (thread-safe so `deinit` can resume them).
+    @ObservationIgnored private let openWaiters = Mutex<[UUID: (generation: Int, continuation: CheckedContinuation<Void, any Error>)]>([:])
     /// Set once the current item's starting tracks and position are in place.
     @ObservationIgnored private var isReady = false
     @ObservationIgnored private var wantsToPlay = false
@@ -197,6 +204,24 @@ public final class EnhancedPlayer {
     }
 
     deinit {
+        let pending = openWaiters.withLock { waiters -> [CheckedContinuation<Void, any Error>] in
+            let list = waiters.values.map(\.continuation)
+            waiters.removeAll()
+            return list
+        }
+        for continuation in pending {
+            continuation.resume(throwing: CancellationError())
+        }
+        let observers = observerCleanup.withLock { state -> ObserverCleanupState in
+            let snapshot = state
+            state = ObserverCleanupState()
+            return snapshot
+        }
+        for observer in observers.sessionObservers { NotificationCenter.default.removeObserver(observer) }
+        for observer in observers.itemObservers { NotificationCenter.default.removeObserver(observer) }
+        if let timeObserver = observers.timeObserver, let player = observers.avPlayer {
+            DispatchQueue.main.async { player.removeTimeObserver(timeObserver) }
+        }
         // The view normally ends the session; this is the backstop.
         if let session = sessionForCleanup.withLock({ $0 }) {
             session.cancelConnections()
@@ -259,18 +284,21 @@ public final class EnhancedPlayer {
         replaceMedia(with: media, startTime: startTime)
         let generation = loadGeneration
         let id = UUID()
+        let waiters = openWaiters
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                if Task.isCancelled {
+                let cancelled = waiters.withLock { map -> Bool in
+                    if Task.isCancelled { return true }
+                    map[id] = (generation, continuation)
+                    return false
+                }
+                if cancelled {
                     continuation.resume(throwing: CancellationError())
-                } else {
-                    openWaiters[id] = (generation, continuation)
                 }
             }
         } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.openWaiters.removeValue(forKey: id)?.continuation.resume(throwing: CancellationError())
-            }
+            let waiter = waiters.withLock { $0.removeValue(forKey: id) }
+            waiter?.continuation.resume(throwing: CancellationError())
         }
     }
 
@@ -280,18 +308,23 @@ public final class EnhancedPlayer {
     }
 
     private func answerWaiters() {
-        let waiters = openWaiters.filter { $0.value.generation == loadGeneration }
-        for (id, waiter) in waiters {
-            openWaiters[id] = nil
-            waiter.continuation.resume()
+        let generation = loadGeneration
+        let matched = openWaiters.withLock { waiters -> [CheckedContinuation<Void, any Error>] in
+            let ids = waiters.filter { $0.value.generation == generation }.map(\.key)
+            return ids.compactMap { waiters.removeValue(forKey: $0)?.continuation }
+        }
+        for continuation in matched {
+            continuation.resume()
         }
     }
 
     private func failWaiters(_ error: any Error, where matches: (Int) -> Bool) {
-        let waiters = openWaiters.filter { matches($0.value.generation) }
-        for (id, waiter) in waiters {
-            openWaiters[id] = nil
-            waiter.continuation.resume(throwing: error)
+        let matched = openWaiters.withLock { waiters -> [CheckedContinuation<Void, any Error>] in
+            let ids = waiters.filter { matches($0.value.generation) }.map(\.key)
+            return ids.compactMap { waiters.removeValue(forKey: $0)?.continuation }
+        }
+        for continuation in matched {
+            continuation.resume(throwing: error)
         }
     }
 
@@ -353,7 +386,7 @@ public final class EnhancedPlayer {
             return
         }
         guard audioTracks.contains(track) else {
-            log(.player).warning("Audio track \(track.index) (\(track.name)) is not one of the loaded media's tracks")
+            log(.player).warning("Audio track \(track.index) (\(track.name.sanitizedForLog)) is not one of the loaded media's tracks")
             return
         }
         audioSelection = track
@@ -368,7 +401,7 @@ public final class EnhancedPlayer {
 
     private func selectSubtitle(_ track: MediaTrack?) {
         if let track, !subtitleTracks.contains(track) {
-            log(.player).warning("Subtitle track \(track.index) (\(track.name)) is not one of the loaded media's tracks")
+            log(.player).warning("Subtitle track \(track.index) (\(track.name.sanitizedForLog)) is not one of the loaded media's tracks")
             return
         }
         subtitleSelection = track
@@ -689,6 +722,7 @@ public final class EnhancedPlayer {
         if let item { logSummary(of: item) }
         sessionObservers.forEach { NotificationCenter.default.removeObserver($0) }
         sessionObservers = []
+        observerCleanup.withLock { $0.sessionObservers = [] }
         background?.end()
         background = nil
         recovering = false
@@ -923,19 +957,19 @@ public final class EnhancedPlayer {
     private func observe(_ item: AVPlayerItem, session: EnhancedPlaybackSession, master: URL) {
         // What AVPlayer itself reports while loading: the server only sees what it asks for.
         let avLogger = log(.avplayer)
-        waitingObservation = avPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+        waitingObservation = avPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self, weak item] player, _ in
             let reason = player.reasonForWaitingToPlay.map { ", waiting: \($0.rawValue)" } ?? ""
             avLogger.info("AVPlayer \(player.timeControlStatus.logName)\(reason)")
             let playing = player.timeControlStatus == .playing
-            Task { @MainActor [weak self] in
+            Task { @MainActor [weak self, weak item] in
                 self?.updateStatus()
-                if playing { self?.logVideoFormat(item, when: "playing") }
+                if playing, let item { self?.logVideoFormat(item, when: "playing") }
             }
         }
-        itemObservations.append(item.observe(\.status, options: [.new]) { [weak self] item, _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.item === item else { return }
-                self.log(.avplayer).log(level: item.status == .failed ? .error : .info, "AVPlayerItem \(item.status.logName)\(item.error.map { ": \($0)" } ?? "")")
+        itemObservations.append(item.observe(\.status, options: [.new]) { [weak self, weak session] item, _ in
+            Task { @MainActor [weak self, weak session] in
+                guard let self, let session, self.item === item else { return }
+                self.log(.avplayer).log(level: item.status == .failed ? .error : .info, "AVPlayerItem \(item.status.logName)\(item.error.map { ": \($0.logDescription)" } ?? "")")
                 switch item.status {
                 case .readyToPlay:
                     self.logVideoFormat(item, when: "ready")
@@ -968,8 +1002,11 @@ public final class EnhancedPlayer {
         })
         let center = NotificationCenter.default
         // Seeks, the player's own and scrubs in the transport bar alike.
-        itemObservers.append(center.addObserver(forName: AVPlayerItem.timeJumpedNotification, object: item, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.logVideoFormat(item, when: "time jumped") }
+        itemObservers.append(center.addObserver(forName: AVPlayerItem.timeJumpedNotification, object: item, queue: .main) { [weak self, weak item] _ in
+            MainActor.assumeIsolated {
+                guard let item else { return }
+                self?.logVideoFormat(item, when: "time jumped")
+            }
         })
         itemObservers.append(center.addObserver(forName: AVPlayerItem.playbackStalledNotification, object: item, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -978,21 +1015,34 @@ public final class EnhancedPlayer {
             }
         })
         let errorLogger = log(.avplayer)
-        itemObservers.append(center.addObserver(forName: AVPlayerItem.newErrorLogEntryNotification, object: item, queue: .main) { _ in
-            guard let event = item.errorLog()?.events.last else { return }
-            errorLogger.warning("AVPlayer error log: \(event.errorDomain) \(event.errorStatusCode) \(event.errorComment ?? "") \(event.uri ?? "")")
+        itemObservers.append(center.addObserver(forName: AVPlayerItem.newErrorLogEntryNotification, object: item, queue: .main) { [weak item] _ in
+            guard let event = item?.errorLog()?.events.last else { return }
+            let comment = (event.errorComment ?? "").sanitizedForLog
+            let uri = event.uri.map { URL(string: $0)?.redactedForLog ?? $0.sanitizedForLog } ?? ""
+            errorLogger.warning("AVPlayer error log: \(event.errorDomain.sanitizedForLog) \(event.errorStatusCode) \(comment) \(uri)")
         })
         itemObservers.append(center.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.status = .ended }
         })
-        itemObservers.append(center.addObserver(forName: AVPlayerItem.mediaSelectionDidChangeNotification, object: item, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateSelectedTracks(item, session: session) }
-        })
-        timeObserver = avPlayer.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 2), queue: .main) { [weak self] time in
+        itemObservers.append(center.addObserver(forName: AVPlayerItem.mediaSelectionDidChangeNotification, object: item, queue: .main) { [weak self, weak item, weak session] _ in
             MainActor.assumeIsolated {
-                guard let self, self.isReady, time.isNumeric else { return }
+                guard let item, let session else { return }
+                self?.updateSelectedTracks(item, session: session)
+            }
+        })
+        let periodicObserver = avPlayer.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 2), queue: .main) { [weak self, weak session] time in
+            MainActor.assumeIsolated {
+                guard let self, let session, self.isReady, time.isNumeric else { return }
                 self.currentTime = .seconds(time.seconds + session.originSeconds)
             }
+        }
+        timeObserver = periodicObserver
+        let currentItemObservers = itemObservers
+        let currentPlayer = avPlayer
+        observerCleanup.withLock {
+            $0.itemObservers = currentItemObservers
+            $0.timeObserver = periodicObserver
+            $0.avPlayer = currentPlayer
         }
     }
 
@@ -1035,6 +1085,10 @@ public final class EnhancedPlayer {
         itemObservers = []
         if let timeObserver { avPlayer.removeTimeObserver(timeObserver) }
         timeObserver = nil
+        observerCleanup.withLock {
+            $0.itemObservers = []
+            $0.timeObserver = nil
+        }
     }
 
     /// What AVPlayer measured over the item, from its access log: one line for the whole item.
@@ -1087,11 +1141,13 @@ public final class EnhancedPlayer {
                 // Category changes come with every activation and say nothing about the route.
                 guard let reason, reason != .categoryChange else { return }
                 let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
-                    .map { "\($0.portType.rawValue) \($0.portName)\($0.channels.map { ", \($0.count) ch" } ?? "")" }
+                    .map { "\($0.portType.rawValue.sanitizedForLog) \($0.portName.sanitizedForLog)\($0.channels.map { ", \($0.count) ch" } ?? "")" }
                     .joined(separator: "; ")
                 logger.notice("Audio route changed (reason \(reason.rawValue)): \(outputs.isEmpty ? "no output" : outputs)")
             },
         ]
+        let currentSessionObservers = sessionObservers
+        observerCleanup.withLock { $0.sessionObservers = currentSessionObservers }
     }
 
     private func didEnterBackground() {

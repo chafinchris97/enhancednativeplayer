@@ -24,7 +24,7 @@ final class SegmentFile: @unchecked Sendable {
     private var written = 0
     private var ending: Ending?
     private var removed = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     /// Creates the file under a name that marks it unfinished; `finish()` moves it to `url`.
     init(segment: Int, url: URL) throws {
@@ -48,28 +48,31 @@ final class SegmentFile: @unchecked Sendable {
     }
 
     func finish() throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard ending == nil else { throw EnhancedPlayerError.cancelled }
-        try FileManager.default.moveItem(at: url.appendingPathExtension("partial"), to: url)
-        ending = .finished
-        try? writer.close()
-        resumeWaiters()
+        let waiting: [CheckedContinuation<Void, Never>] = try lock.withLock {
+            guard ending == nil else { throw EnhancedPlayerError.cancelled }
+            try FileManager.default.moveItem(at: url.appendingPathExtension("partial"), to: url)
+            ending = .finished
+            try? writer.close()
+            return detachWaitersLocked()
+        }
+        waiting.forEach { $0.resume() }
     }
 
     /// Ends the segment where it is, unless it is finished, and deletes it. Readers of a
     /// finished one still get all of it: an open file stays readable after unlink.
     func discard() {
-        lock.lock()
-        defer { lock.unlock() }
-        removed = true
-        if ending == nil {
-            ending = .abandoned
-            resumeWaiters()
-            try? FileManager.default.removeItem(at: url.appendingPathExtension("partial"))
-        } else {
-            try? FileManager.default.removeItem(at: url)
+        let waiting: [CheckedContinuation<Void, Never>] = lock.withLock {
+            removed = true
+            if ending == nil {
+                ending = .abandoned
+                try? FileManager.default.removeItem(at: url.appendingPathExtension("partial"))
+                return detachWaitersLocked()
+            } else {
+                try? FileManager.default.removeItem(at: url)
+                return []
+            }
         }
+        waiting.forEach { $0.resume() }
     }
 
     /// A handle of its own for a reader, from the segment's start.
@@ -80,18 +83,28 @@ final class SegmentFile: @unchecked Sendable {
         }
     }
 
-    /// Waits until there is something past `offset` or the segment has ended.
+    /// Waits until there is something past `offset`, the segment has ended, or the task is cancelled.
     func progress(past offset: Int) async -> Progress {
         while true {
+            if Task.isCancelled { return .ended(.abandoned) }
             if let progress = lock.withLock({ available(past: offset) }) { return progress }
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                lock.lock()
-                defer { lock.unlock() }
-                if available(past: offset) != nil {
-                    continuation.resume()
-                } else {
-                    waiters.append(continuation)
+            let waiterID = UUID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    let shouldResume = lock.withLock { () -> Bool in
+                        if Task.isCancelled || available(past: offset) != nil {
+                            return true
+                        }
+                        waiters[waiterID] = continuation
+                        return false
+                    }
+                    if shouldResume {
+                        continuation.resume()
+                    }
                 }
+            } onCancel: {
+                let cancelled = lock.withLock { waiters.removeValue(forKey: waiterID) }
+                cancelled?.resume()
             }
         }
     }
@@ -103,15 +116,16 @@ final class SegmentFile: @unchecked Sendable {
     }
 
     private func wake(_ change: () -> Void) {
-        lock.lock()
-        defer { lock.unlock() }
-        change()
-        resumeWaiters()
+        let waiting = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            change()
+            return detachWaitersLocked()
+        }
+        waiting.forEach { $0.resume() }
     }
 
-    private func resumeWaiters() {
-        let waiting = waiters
+    private func detachWaitersLocked() -> [CheckedContinuation<Void, Never>] {
+        let waiting = Array(waiters.values)
         waiters.removeAll()
-        waiting.forEach { $0.resume() }
+        return waiting
     }
 }

@@ -142,17 +142,25 @@ final class Demuxer {
 
     private init(io: any DemuxerIO, name: String, bufferSize: Int32, findStreamInfo: Bool) throws {
         cursor = Unmanaged.passRetained(CursorBox(io))
-        guard let buffer = av_malloc(Int(bufferSize))?.assumingMemoryBound(to: UInt8.self),
-              let avioCtx = avio_alloc_context(buffer, bufferSize, 0, cursor.toOpaque(), remoteRead, nil, remoteSeek) else {
+        guard let buffer = av_malloc(Int(bufferSize))?.assumingMemoryBound(to: UInt8.self) else {
+            cursor.release()
+            throw EnhancedPlayerError.ffmpeg(operation: "av_malloc", code: -ENOMEM, message: "out of memory")
+        }
+        guard let avioCtx = avio_alloc_context(buffer, bufferSize, 0, cursor.toOpaque(), remoteRead, nil, remoteSeek) else {
+            av_free(buffer)
             cursor.release()
             throw EnhancedPlayerError.ffmpeg(operation: "avio_alloc_context", code: -ENOMEM, message: "out of memory")
         }
         avio = avioCtx
 
-        var ctx = avformat_alloc_context()
-        ctx?.pointee.pb = avioCtx
-        ctx?.pointee.flags |= AVFMT_FLAG_CUSTOM_IO
-        ctx?.pointee.interrupt_callback = AVIOInterruptCB(callback: remoteInterrupt, opaque: cursor.toOpaque())
+        guard let allocated = avformat_alloc_context() else {
+            close()
+            throw EnhancedPlayerError.ffmpeg(operation: "avformat_alloc_context", code: -ENOMEM, message: "out of memory")
+        }
+        var ctx: UnsafeMutablePointer<AVFormatContext>? = allocated
+        allocated.pointee.pb = avioCtx
+        allocated.pointee.flags |= AVFMT_FLAG_CUSTOM_IO
+        allocated.pointee.interrupt_callback = AVIOInterruptCB(callback: remoteInterrupt, opaque: cursor.toOpaque())
         let opened = avformat_open_input(&ctx, name.isEmpty ? "remote" : name, nil, nil)
         guard opened >= 0, let ctx else {
             close()

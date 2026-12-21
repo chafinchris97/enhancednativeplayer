@@ -75,7 +75,7 @@ struct AudioCopyProducer: SegmentProducer {
             if start > 0, clock.isBefore(ts, segment: start) { continue }
             current = clock.advance(current, for: ts)
 
-            let copy = packet.clone()
+            let copy = try packet.clone()
             copy.pts = inTB.rescale(ts + offset, to: outTB)
             copy.dts = copy.pts
             lastDuration = inTB.rescale(packet.duration, to: outTB)

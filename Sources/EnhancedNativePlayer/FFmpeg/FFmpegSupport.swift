@@ -112,7 +112,10 @@ final class Packet {
     let pointer: UnsafeMutablePointer<AVPacket>
 
     init() {
-        pointer = av_packet_alloc()
+        guard let allocated = av_packet_alloc() else {
+            preconditionFailure("av_packet_alloc returned nil")
+        }
+        pointer = allocated
     }
 
     deinit {
@@ -120,9 +123,9 @@ final class Packet {
         av_packet_free(&p)
     }
 
-    func clone() -> Packet {
+    func clone() throws -> Packet {
         let copy = Packet()
-        av_packet_ref(copy.pointer, pointer)
+        try FF.check(av_packet_ref(copy.pointer, pointer), "av_packet_ref")
         return copy
     }
 
@@ -130,11 +133,17 @@ final class Packet {
 
     /// Applies the rewriter to the payload. Timing and flags stay; side data goes.
     func rewrite(with rewriter: SDRBitstreamRewriter) throws {
-        let payload = UnsafeBufferPointer(start: pointer.pointee.data, count: Int(pointer.pointee.size))
+        guard let data = pointer.pointee.data, pointer.pointee.size > 0 else { return }
+        let payload = UnsafeBufferPointer(start: data, count: Int(pointer.pointee.size))
         guard let bytes = rewriter.rewrite(payload) else { return }
+        guard bytes.count <= Int(Int32.max) else {
+            throw EnhancedPlayerError.ffmpeg(operation: "av_new_packet", code: -ENOMEM, message: "packet too large")
+        }
         let out = Packet()
         try FF.check(av_new_packet(out.pointer, Int32(bytes.count)), "av_new_packet")
-        out.pointer.pointee.data.update(from: bytes, count: bytes.count)
+        if !bytes.isEmpty {
+            out.pointer.pointee.data.update(from: bytes, count: bytes.count)
+        }
         try FF.check(av_packet_copy_props(out.pointer, pointer), "av_packet_copy_props")
         av_packet_free_side_data(out.pointer)
         av_packet_unref(pointer)
@@ -162,7 +171,10 @@ final class Frame {
     let pointer: UnsafeMutablePointer<AVFrame>
 
     init() {
-        pointer = av_frame_alloc()
+        guard let allocated = av_frame_alloc() else {
+            preconditionFailure("av_frame_alloc returned nil")
+        }
+        pointer = allocated
     }
 
     deinit {

@@ -39,11 +39,13 @@ final class EnhancedPlaybackSession: Sendable {
 
     private let core: PlaybackSessionCore
     private let server: HLSServer
+    private let ffmpegLogToken: FFmpegLog.RouteToken
     private let renderedKeyframeTicks = Mutex<[Int64]?>(nil)
 
-    private init(masterPlaylistURL: URL, core: PlaybackSessionCore, server: HLSServer, logger: Logger) {
+    private init(masterPlaylistURL: URL, core: PlaybackSessionCore, server: HLSServer, logger: Logger, ffmpegLogToken: FFmpegLog.RouteToken) {
         self.masterPlaylistURL = masterPlaylistURL
         self.logger = logger
+        self.ffmpegLogToken = ffmpegLogToken
         self.sdrMasterPlaylistURL = !core.context.hasSDRMaster ? nil : masterPlaylistURL.deletingLastPathComponent().appendingPathComponent("master_sdr.m3u8")
         self.isHDR = core.context.media.video.isHDR
         self.core = core
@@ -75,12 +77,18 @@ final class EnhancedPlaybackSession: Sendable {
             logger[metadataKey: LogMetadata.session] = .string(LogMetadata.newSessionID())
             return logger
         }()
-        FFmpegLog.route(to: logger)
+        let ffmpegLogToken = FFmpegLog.route(to: logger)
         logger.category(.player).notice("\(SessionDescription.environment(configuration: configuration))")
         let started = Date()
 
         let base = SessionCache.base(for: configuration)
-        let sessionDirectory = try SessionDirectory(base: base)
+        let sessionDirectory: SessionDirectory
+        do {
+            sessionDirectory = try SessionDirectory(base: base)
+        } catch {
+            FFmpegLog.unroute(ffmpegLogToken)
+            throw error
+        }
         let directory = sessionDirectory.url
         let sweepLogger = logger.category(.player)
         Task.detached(priority: .utility) { SessionCache.removeStale(in: base, logger: sweepLogger) }
@@ -101,6 +109,7 @@ final class EnhancedPlaybackSession: Sendable {
             )
         } catch {
             sessionDirectory.remove()
+            FFmpegLog.unroute(ffmpegLogToken)
             throw error
         }
 
@@ -148,6 +157,7 @@ final class EnhancedPlaybackSession: Sendable {
         } catch {
             file.close()
             sessionDirectory.remove()
+            FFmpegLog.unroute(ffmpegLogToken)
             throw error
         }
 
@@ -156,10 +166,11 @@ final class EnhancedPlaybackSession: Sendable {
             let port = try await server.start()
             let master = URL(string: "http://127.0.0.1:\(port)/\(server.token)/master.m3u8")!
             logger.category(.server).info("Serving http://127.0.0.1:\(port)/…/master.m3u8")
-            return EnhancedPlaybackSession(masterPlaylistURL: master, core: core, server: server, logger: logger)
+            return EnhancedPlaybackSession(masterPlaylistURL: master, core: core, server: server, logger: logger, ffmpegLogToken: ffmpegLogToken)
         } catch {
             await server.stop()
             core.shutdown()
+            FFmpegLog.unroute(ffmpegLogToken)
             throw error
         }
     }
@@ -477,6 +488,11 @@ final class EnhancedPlaybackSession: Sendable {
         core.stopSegments()
         await server.stop()
         core.shutdown()
+        FFmpegLog.unroute(ffmpegLogToken)
+    }
+
+    deinit {
+        FFmpegLog.unroute(ffmpegLogToken)
     }
 }
 

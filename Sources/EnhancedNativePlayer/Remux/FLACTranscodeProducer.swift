@@ -115,7 +115,7 @@ struct FLACTranscodeProducer: SegmentProducer {
                 if result == FF.errorEAGAIN || result == FF.errorEOF { return }
                 try FF.check(result, "avcodec_receive_packet(flac)")
                 av_packet_free_side_data(packet.pointer)
-                let out = packet.clone()
+                let out = try packet.clone()
                 packet.unref()
                 let block = (out.pts - origin) / blockSize
                 if block >= 0, block < (1 << 31) {
@@ -337,9 +337,14 @@ extension Packet {
     func withData(_ transform: ([UInt8]) -> [UInt8]?) {
         guard let data = pointer.pointee.data, pointer.pointee.size > 0 else { return }
         let bytes = Array(UnsafeBufferPointer(start: data, count: Int(pointer.pointee.size)))
-        guard let replaced = transform(bytes) else { return }
+        guard let replaced = transform(bytes),
+              replaced.count <= Int(Int32.max) - Int(AV_INPUT_BUFFER_PADDING_SIZE) else { return }
         guard let buffer = av_buffer_alloc(replaced.count + Int(AV_INPUT_BUFFER_PADDING_SIZE)) else { return }
-        replaced.withUnsafeBufferPointer { buffer.pointee.data.update(from: $0.baseAddress!, count: replaced.count) }
+        replaced.withUnsafeBufferPointer { src in
+            if let base = src.baseAddress, !replaced.isEmpty {
+                buffer.pointee.data.update(from: base, count: replaced.count)
+            }
+        }
         memset(buffer.pointee.data + replaced.count, 0, Int(AV_INPUT_BUFFER_PADDING_SIZE))
         av_buffer_unref(&pointer.pointee.buf)
         pointer.pointee.buf = buffer

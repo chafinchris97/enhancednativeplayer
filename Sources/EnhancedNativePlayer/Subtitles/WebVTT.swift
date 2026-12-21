@@ -39,10 +39,46 @@ enum WebVTT {
         var text = header
         for cue in cues {
             var timing = "\(timestamp(cue.startTicks)) --> \(timestamp(cue.endTicks))"
-            if let settings = cue.settings { timing += " \(settings)" }
-            text += "\n\(timing)\n\(cue.text)\n"
+            if let settings = cue.settings.flatMap(sanitizedSettings) { timing += " \(settings)" }
+            let body = sanitizeCueBody(cue.text)
+            text += "\n\(timing)\n\(body)\n"
         }
         return text
+    }
+
+    /// Strips line breaks, control characters, and non-`key:value` / `-->` tokens from
+    /// WebVTT cue settings so untrusted container side data cannot inject raw WebVTT blocks.
+    static func sanitizedSettings(_ raw: String) -> String? {
+        // Drop anything after a line break first so injected lines/blocks are discarded wholly.
+        var firstLine = String.UnicodeScalarView()
+        for scalar in raw.unicodeScalars {
+            if scalar == "\r" || scalar == "\n" || scalar == "\u{000B}" || scalar == "\u{000C}" ||
+               scalar == "\u{0085}" || scalar == "\u{2028}" || scalar == "\u{2029}" {
+                break
+            }
+            if scalar.value >= 0x20 && scalar.value != 0x7F || scalar == "\t" {
+                firstLine.append(scalar)
+            }
+            if firstLine.count >= 512 { break }
+        }
+        let tokens = String(firstLine).split { $0 == " " || $0 == "\t" }.filter { token in
+            guard !token.contains("-->"), let colon = token.firstIndex(of: ":") else { return false }
+            let key = token[..<colon]
+            let value = token[token.index(after: colon)...]
+            guard !key.isEmpty, !value.isEmpty else { return false }
+            return key.unicodeScalars.allSatisfy { s in
+                (s.value >= 0x41 && s.value <= 0x5A) ||
+                (s.value >= 0x61 && s.value <= 0x7A) ||
+                (s.value >= 0x30 && s.value <= 0x39) ||
+                s == "-" || s == "_"
+            }
+        }
+        return tokens.isEmpty ? nil : tokens.joined(separator: " ")
+    }
+
+    private static func sanitizeCueBody(_ text: String) -> String {
+        let escaped = text.replacingOccurrences(of: "-->", with: "--&gt;")
+        return cleanLines(escaped) ?? ""
     }
 
     /// A WebVTT segment with no visible text, used when a 10 s text subtitle segment has no
@@ -82,7 +118,7 @@ enum WebVTT {
         case .plainText:
             return cleanLines(sanitized(decoded(payload), keepingTags: false))
         case .webVTT:
-            return cleanLines(escapingBareAmpersands(decoded(payload)))
+            return cleanLines(escapingBareAmpersands(decoded(payload)).replacingOccurrences(of: "-->", with: "--&gt;"))
         case .movText:
             // A big-endian length, the text, then style boxes.
             guard payload.count >= 2 else { return nil }

@@ -8,8 +8,8 @@ after the seek against an empty context, and reads them at the wrong bit
 offsets. The decoder already reads both headers from extradata at init;
 this makes the parser do the same before its first packet.
 ---
- libavcodec/vc1_parser.c | 47 +++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 47 insertions(+)
+ libavcodec/vc1_parser.c | 50 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 50 insertions(+)
 
 diff --git a/libavcodec/vc1_parser.c b/libavcodec/vc1_parser.c
 index 595d066..037fc9a 100644
@@ -23,7 +23,7 @@ index 595d066..037fc9a 100644
  #include "parser.h"
  #include "parser_internal.h"
  #include "vc1.h"
-@@ -58,8 +59,49 @@ typedef struct VC1ParseContext {
+@@ -58,8 +59,52 @@ typedef struct VC1ParseContext {
      uint8_t unesc_buffer[UNESCAPED_LIMIT];
      size_t unesc_index;
      VC1ParseSearchState search_state;
@@ -50,7 +50,7 @@ index 595d066..037fc9a 100644
 +
 +    if (!buf || size < 4)
 +        return;
-+    unesc = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
++    unesc = av_mallocz((size_t)size + AV_INPUT_BUFFER_PADDING_SIZE);
 +    if (!unesc)
 +        return;
 +    vpc->v.s.avctx = avctx;
@@ -59,11 +59,14 @@ index 595d066..037fc9a 100644
 +        int len = vpc->v.vc1dsp.vc1_unescape_buffer(buf + start + 4, next - start - 4, unesc);
 +        GetBitContext gb;
 +
-+        if (len > 0 && init_get_bits8(&gb, unesc, len) >= 0) {
-+            if (buf[start + 3] == (VC1_CODE_SEQHDR & 0xFF))
-+                ff_vc1_decode_sequence_header(avctx, &vpc->v, &gb);
-+            else if (buf[start + 3] == (VC1_CODE_ENTRYPOINT & 0xFF))
-+                ff_vc1_decode_entry_point(avctx, &vpc->v, &gb);
++        if (len > 0 && len <= size) {
++            memset(unesc + len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
++            if (init_get_bits8(&gb, unesc, len) >= 0) {
++                if (buf[start + 3] == (VC1_CODE_SEQHDR & 0xFF))
++                    ff_vc1_decode_sequence_header(avctx, &vpc->v, &gb);
++                else if (buf[start + 3] == (VC1_CODE_ENTRYPOINT & 0xFF))
++                    ff_vc1_decode_entry_point(avctx, &vpc->v, &gb);
++            }
 +        }
 +        start = next;
 +    }
@@ -73,7 +76,7 @@ index 595d066..037fc9a 100644
  static void vc1_extract_header(AVCodecParserContext *s, AVCodecContext *avctx,
                                 const uint8_t *buf, int buf_size)
  {
-@@ -142,6 +184,11 @@ static int vc1_parse(AVCodecParserContext *s,
+@@ -142,6 +187,11 @@ static int vc1_parse(AVCodecParserContext *s,
      int next = END_NOT_FOUND;
      int i = vpc->bytes_to_skip;
  

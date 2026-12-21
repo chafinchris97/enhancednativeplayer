@@ -192,7 +192,7 @@ struct PlaceholderVideoProducer: SegmentProducer {
         for segment in run.startSegment..<context.plan.count {
             try run.token.throwIfCancelled()
             for time in PlaceholderVideo.frameTimes(context, segment: segment) {
-                let packet = frame.clone()
+                let packet = try frame.clone()
                 packet.pts = inTB.rescale(time + offset, to: outTB)
                 packet.dts = packet.pts
                 packet.duration = 0

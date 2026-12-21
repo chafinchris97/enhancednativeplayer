@@ -534,6 +534,79 @@ struct SecurityTests {
         #expect(FileManager.default.fileExists(atPath: fakeDir.path))
     }
 
+    // MARK: - Low-severity defensive hardening (#18–#22)
+
+    @Test func webVTTSanitizesSettingsAndEscapesCueTimingArrows() {
+        // #18: Newlines / injected blocks in WebVTT settings side data are dropped.
+        #expect(WebVTT.sanitizedSettings("align:start\r\n\r\nSTYLE\n::cue { color: red }") == "align:start")
+        #expect(WebVTT.sanitizedSettings("line:10% --> evil align:end") == "line:10% align:end")
+        #expect(WebVTT.sanitizedSettings("\nSTYLE") == nil)
+
+        // #18: Raw WebVTT cue bodies escape `-->` so forged timing lines cannot be injected.
+        let body = WebVTT.cueText(payload: Array("hello\n00:00:01.000 --> 00:00:02.000\nforged".utf8), format: .webVTT)
+        #expect(body != nil)
+        #expect(body?.contains("-->") == false)
+        #expect(body?.contains("--&gt;") == true)
+
+        let doc = WebVTT.document([
+            SubtitleCue(
+                startTicks: 0,
+                endTicks: 10_000_000,
+                text: "a --> b\n\nforged",
+                settings: "align:start\nSTYLE\n::cue {}"
+            )
+        ])
+        #expect(!doc.contains("STYLE"))
+        #expect(doc.components(separatedBy: "-->").count == 2) // exactly one timing line
+    }
+
+    @Test func loggingSanitizesControlCharsBoundsThrottleAndUnroutesFFmpegLog() {
+        // #19: Control characters and Unicode line separators are neutralized.
+        let clean = "hello\r\nFAKE\u{001B}[31m\u{2028}line".sanitizedForLog
+        #expect(!clean.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F || $0.value == 0x2028 })
+
+        // #19: LogThrottle caps tracked keys under adversarial distinct messages.
+        let throttle = LogThrottle(interval: .seconds(60), maxKeys: 8)
+        let logger = Logger(label: "test.throttle") { _ in SwiftLogNoOpLogHandler() }
+        for i in 0..<50 {
+            throttle.log(logger, .warning, key: "unique-key-\(i)") { "msg \(i)" }
+        }
+        #expect(throttle.trackedKeyCount <= 8)
+
+        // #19: FFmpegLog route tokens are individually unrouted without leaking or clobbering siblings.
+        let baseline = FFmpegLog.activeRouteCount
+        let tokenA = FFmpegLog.route(to: logger)
+        let tokenB = FFmpegLog.route(to: logger)
+        #expect(FFmpegLog.activeRouteCount == baseline + 2)
+        FFmpegLog.unroute(tokenA)
+        #expect(FFmpegLog.activeRouteCount == baseline + 1)
+        FFmpegLog.unroute(tokenB)
+        #expect(FFmpegLog.activeRouteCount == baseline)
+    }
+
+    @Test func segmentFileProgressRespondsToTaskCancellation() async throws {
+        // #22: Cancelling a reader waiting on an unfinished SegmentFile unblocks promptly.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ENP-seg-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let file = try SegmentFile(segment: 0, url: dir.appendingPathComponent("seg_0.mp4"))
+        defer { file.discard() }
+
+        let started = ContinuousClock.now
+        let waiter = Task { await file.progress(past: 0) }
+        try await Task.sleep(for: .milliseconds(30))
+        waiter.cancel()
+        let result = await waiter.value
+        let elapsed = ContinuousClock.now - started
+        if case .ended(.abandoned) = result {
+            // Expected on cancellation.
+        } else {
+            Issue.record("Expected .ended(.abandoned) after Task cancellation, got \(result)")
+        }
+        #expect(elapsed < .seconds(2))
+    }
+
     private static func rawHTTPStatus(port: Int, request: String) async throws -> Int {
         let conn = NWConnection(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: UInt16(port))!, using: .tcp)
         conn.start(queue: .global())

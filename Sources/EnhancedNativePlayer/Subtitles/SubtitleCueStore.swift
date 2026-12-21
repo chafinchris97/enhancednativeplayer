@@ -241,7 +241,7 @@ enum SubtitleCueReader {
     private static func settings(of packet: Packet) -> String? {
         var size = 0
         guard let data = av_packet_get_side_data(packet.pointer, AV_PKT_DATA_WEBVTT_SETTINGS, &size), size > 0 else { return nil }
-        return String(decoding: UnsafeBufferPointer(start: data, count: size), as: UTF8.self)
+        return WebVTT.sanitizedSettings(String(decoding: UnsafeBufferPointer(start: data, count: size), as: UTF8.self))
     }
 }
 

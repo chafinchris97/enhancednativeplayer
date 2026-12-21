@@ -80,7 +80,7 @@ struct VideoProducer: SegmentProducer {
                     current += 1
                 }
             }
-            let copy = packet.clone()
+            let copy = try packet.clone()
             if packet.isKeyframe, ts != FF.noPTS, let trickplay, trickplay.wantsHarvest(keyframeTimestamp: ts),
                let data = packet.pointer.pointee.data, packet.pointer.pointee.size > 0 {
                 trickplay.harvest(keyframeTimestamp: ts, packetData: Data(bytes: data, count: Int(packet.pointer.pointee.size)))

@@ -235,10 +235,15 @@ final class ASSSampleBufferFactory {
     private static func dirtyRect(of buffer: CVPixelBuffer) -> (x: Int, y: Int, w: Int, h: Int)? {
         guard let raw = CVBufferCopyAttachment(buffer, dirtyRectKey as CFString, nil), CFGetTypeID(raw) == CFDataGetTypeID() else { return nil }
         let data = unsafeDowncast(raw, to: CFData.self)
-        guard CFDataGetLength(data) == MemoryLayout<Int32>.size * 4, let ptr = CFDataGetBytePtr(data) else { return nil }
-        return ptr.withMemoryRebound(to: Int32.self, capacity: 4) {
-            (Int($0[0]), Int($0[1]), Int($0[2]), Int($0[3]))
-        }
+        let stride = MemoryLayout<Int32>.size
+        guard CFDataGetLength(data) == stride * 4, let ptr = CFDataGetBytePtr(data) else { return nil }
+        let rawPtr = UnsafeRawPointer(ptr)
+        return (
+            Int(rawPtr.loadUnaligned(fromByteOffset: 0, as: Int32.self)),
+            Int(rawPtr.loadUnaligned(fromByteOffset: stride, as: Int32.self)),
+            Int(rawPtr.loadUnaligned(fromByteOffset: stride * 2, as: Int32.self)),
+            Int(rawPtr.loadUnaligned(fromByteOffset: stride * 3, as: Int32.self))
+        )
     }
 
     private static func setDirtyRect(_ rect: (Int, Int, Int, Int), on buffer: CVPixelBuffer) {

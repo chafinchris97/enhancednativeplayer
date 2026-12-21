@@ -44,8 +44,19 @@ final class FragmentedMP4Writer {
 
     init(configure: (UnsafeMutablePointer<AVStream>) throws -> Void) throws {
         var ctx: UnsafeMutablePointer<AVFormatContext>?
-        try FF.check(avformat_alloc_output_context2(&ctx, nil, "mp4", nil), "avformat_alloc_output_context2")
-        guard let ctx, let stream = avformat_new_stream(ctx, nil) else {
+        do {
+            try FF.check(avformat_alloc_output_context2(&ctx, nil, "mp4", nil), "avformat_alloc_output_context2")
+        } catch {
+            sink.release()
+            throw error
+        }
+        guard let ctx else {
+            sink.release()
+            throw EnhancedPlayerError.ffmpeg(operation: "avformat_alloc_output_context2", code: -ENOMEM, message: "out of memory")
+        }
+        guard let stream = avformat_new_stream(ctx, nil) else {
+            avformat_free_context(ctx)
+            sink.release()
             throw EnhancedPlayerError.ffmpeg(operation: "avformat_new_stream", code: -ENOMEM, message: "out of memory")
         }
         context = ctx
@@ -54,8 +65,11 @@ final class FragmentedMP4Writer {
         do {
             try configure(stream)
             let size: Int32 = 64 * 1024
-            guard let buffer = av_malloc(Int(size))?.assumingMemoryBound(to: UInt8.self),
-                  let io = avio_alloc_context(buffer, size, 1, sink.toOpaque(), nil, sinkWrite, nil) else {
+            guard let buffer = av_malloc(Int(size))?.assumingMemoryBound(to: UInt8.self) else {
+                throw EnhancedPlayerError.ffmpeg(operation: "av_malloc", code: -ENOMEM, message: "out of memory")
+            }
+            guard let io = avio_alloc_context(buffer, size, 1, sink.toOpaque(), nil, sinkWrite, nil) else {
+                av_free(buffer)
                 throw EnhancedPlayerError.ffmpeg(operation: "avio_alloc_context", code: -ENOMEM, message: "out of memory")
             }
             avio = io
