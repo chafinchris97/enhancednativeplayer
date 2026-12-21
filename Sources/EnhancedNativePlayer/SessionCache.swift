@@ -15,20 +15,29 @@ final class SessionDirectory: Sendable {
     private let lockURL: URL
     private let descriptor: Mutex<Int32>
 
+    private static var directoryAttributes: [FileAttributeKey: Any] {
+        var attrs: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+        #if os(iOS) || os(tvOS)
+        attrs[.protectionKey] = FileProtectionType.completeUntilFirstUserAuthentication
+        #endif
+        return attrs
+    }
+
     init(base: URL) throws {
         let name = UUID().uuidString
-        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true, attributes: Self.directoryAttributes)
         lockURL = base.appendingPathComponent(name + SessionCache.lockSuffix)
-        let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
+        let fd = open(lockURL.path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: lockURL.path]) }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             close(fd)
+            unlink(lockURL.path)
             throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: lockURL.path])
         }
         descriptor = Mutex(fd)
         url = base.appendingPathComponent(name, isDirectory: true)
         do {
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false, attributes: Self.directoryAttributes)
         } catch {
             remove()
             throw error
@@ -73,11 +82,18 @@ enum SessionCache {
         for name in names {
             let directory = base.appendingPathComponent(name, isDirectory: true)
             let lockPath = base.appendingPathComponent(name + lockSuffix).path
-            let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
+            let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
             guard fd >= 0 else { continue }
             defer { close(fd) }
             // Held: that session is running, in this process or another.
             guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { continue }
+            // Verify the locked file descriptor still refers to the same inode at `lockPath`.
+            var fdStat = stat()
+            var pathStat = stat()
+            guard fstat(fd, &fdStat) == 0, lstat(lockPath, &pathStat) == 0,
+                  fdStat.st_dev == pathStat.st_dev, fdStat.st_ino == pathStat.st_ino else {
+                continue
+            }
             if FileManager.default.fileExists(atPath: directory.path) {
                 do {
                     try FileManager.default.removeItem(at: directory)

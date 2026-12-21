@@ -138,11 +138,16 @@ make_framework() {
 	esac
 	mkdir -p "$contents/Headers" "$contents/Modules" "$resources"
 
-	inputs=""
-	for slice in "$@"; do inputs="$inputs $WORK/$slice/EPLibass"; done
-	lipo -create $inputs -output "$contents/EPLibass"
+	first_slice=$1
+	n=$#
+	while [ "$n" -gt 0 ]; do
+		slice=$1; shift
+		set -- "$@" "$WORK/$slice/EPLibass"
+		n=$((n - 1))
+	done
+	lipo -create "$@" -output "$contents/EPLibass"
 	strip -x "$contents/EPLibass"
-	cp "$WORK/$1/prefix/include/ass/ass.h" "$WORK/$1/prefix/include/ass/ass_types.h" "$contents/Headers/"
+	cp "$WORK/$first_slice/prefix/include/ass/ass.h" "$WORK/$first_slice/prefix/include/ass/ass_types.h" "$contents/Headers/"
 	cat >"$contents/Modules/module.modulemap" <<EOF
 framework module EPLibass {
     header "ass.h"
@@ -191,9 +196,9 @@ make_framework macos $MACOS_MIN macos-arm64 macos-x86_64
 
 rm -rf "$OUT"
 mkdir -p "$(dirname "$OUT")"
-args=""
+set --
 for platform in ios ios-sim tvos tvos-sim macos; do
-	args="$args -framework $WORK/frameworks/$platform/EPLibass.framework"
+	set -- "$@" -framework "$WORK/frameworks/$platform/EPLibass.framework"
 done
-xcodebuild -create-xcframework $args -output "$OUT" >/dev/null
+xcodebuild -create-xcframework "$@" -output "$OUT" >/dev/null
 echo "wrote $OUT (libass $LIBASS, FreeType $FREETYPE, FriBidi $FRIBIDI, HarfBuzz $HARFBUZZ)"

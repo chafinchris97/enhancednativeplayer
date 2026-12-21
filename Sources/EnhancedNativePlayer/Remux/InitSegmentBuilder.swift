@@ -60,9 +60,13 @@ enum InitSegmentBuilder {
         }
     }
 
+    private static let maxFirstPacketScan = 2000
+
     private static func muxFirstPacket(of streamIndex: Int32, demuxer: Demuxer, writer: FragmentedMP4Writer) throws -> Data {
         let packet = Packet()
-        while try demuxer.read(into: packet) {
+        var scanned = 0
+        while scanned < maxFirstPacketScan, try demuxer.read(into: packet) {
+            scanned += 1
             guard packet.streamIndex == streamIndex else { continue }
             packet.pts = 0
             packet.dts = 0

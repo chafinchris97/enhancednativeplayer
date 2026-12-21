@@ -338,6 +338,231 @@ struct SecurityTests {
         #expect(throws: EnhancedPlayerError.self) { _ = try demuxer.stream(demuxer.streamCount) }
         #expect(throws: EnhancedPlayerError.self) { _ = try demuxer.stream(999) }
     }
+
+    // MARK: - 7. Medium-Severity Hardening Tests
+
+    @Test func httpRequestParserRejectsAmbiguousAndOversizedBodies() {
+        // Duplicate Content-Length
+        #expect(throws: HTTPRequestParser.Failure.malformed) {
+            try HTTPRequestParser.parse(Data("POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n".utf8))
+        }
+        // Duplicate Transfer-Encoding
+        #expect(throws: HTTPRequestParser.Failure.malformed) {
+            try HTTPRequestParser.parse(Data("GET / HTTP/1.1\r\nTransfer-Encoding: identity\r\nTransfer-Encoding: chunked\r\n\r\n".utf8))
+        }
+        // GET with non-zero Content-Length
+        #expect(throws: HTTPRequestParser.Failure.malformed) {
+            try HTTPRequestParser.parse(Data("GET /master.m3u8 HTTP/1.1\r\nContent-Length: 10\r\n\r\n".utf8))
+        }
+        // Oversized Content-Length
+        #expect(throws: HTTPRequestParser.Failure.bodyTooLarge) {
+            try HTTPRequestParser.parse(Data("POST / HTTP/1.1\r\nContent-Length: 999999999\r\n\r\n".utf8))
+        }
+    }
+
+    @Test func hlsServerEnforcesPerSessionTokenAndLoopbackHost() async throws {
+        // Build a minimal valid fMP4 so EnhancedPlaybackSession.start succeeds end-to-end.
+        let mp4 = try Self.makeTinyMP4()
+        let server = try await HeaderCapturingServer(mode: .serveFile(mp4))
+        defer { server.stop() }
+        let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("ENP-sec-hls-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+
+        var config = EnhancedPlayerConfiguration()
+        config.cacheDirectory = cacheDir
+        let session = try await EnhancedPlaybackSession.start(url: server.url, configuration: config)
+        defer { Task { await session.stop() } }
+
+        let masterURL = session.masterPlaylistURL
+        let port = try #require(masterURL.port)
+        // Path must be /<32-hex-token>/master.m3u8
+        let parts = masterURL.path.split(separator: "/")
+        #expect(parts.count == 2)
+        #expect(parts[0].count == 32)
+        #expect(parts[1] == "master.m3u8")
+
+        // Valid request with session token succeeds.
+        let (_, okResp) = try await URLSession.shared.data(from: masterURL)
+        #expect((okResp as? HTTPURLResponse)?.statusCode == 200)
+
+        // Request without token returns 404.
+        let noTokenURL = URL(string: "http://127.0.0.1:\(port)/master.m3u8")!
+        let (_, noTokenResp) = try await URLSession.shared.data(from: noTokenURL)
+        #expect((noTokenResp as? HTTPURLResponse)?.statusCode == 404)
+
+        // Request with wrong token returns 404.
+        let wrongTokenURL = URL(string: "http://127.0.0.1:\(port)/00000000000000000000000000000000/master.m3u8")!
+        let (_, wrongTokenResp) = try await URLSession.shared.data(from: wrongTokenURL)
+        #expect((wrongTokenResp as? HTTPURLResponse)?.statusCode == 404)
+
+        // DNS rebinding Host header returns 403.
+        let rebindStatus = try await Self.rawHTTPStatus(
+            port: port,
+            request: "GET \(masterURL.path) HTTP/1.1\r\nHost: attacker.example:\(port)\r\nConnection: close\r\n\r\n"
+        )
+        #expect(rebindStatus == 403)
+    }
+
+    @Test func rangeConnectionRejectsMalformedContentRangeWithoutCrashing() async throws {
+        let badRanges = [
+            "bytes /10-20",
+            "bytes 0-99/0",
+            "bytes 0-9223372036854775807/9223372036854775807",
+            "bytes 0-100/50",
+        ]
+        for range in badRanges {
+            let rawReply = Data("HTTP/1.1 206 Partial Content\r\nContent-Range: \(range)\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest".utf8)
+            let server = try await HeaderCapturingServer(mode: .raw(rawReply))
+            defer { server.stop() }
+            let conn = RangeConnection(url: server.url, headers: [:], offset: 0, queue: DispatchQueue(label: "test.malformed"))
+            defer { conn.cancel() }
+            await #expect(throws: RangeConnection.Failure.self) {
+                _ = try await withCheckedThrowingContinuation { continuation in
+                    conn.start { continuation.resume(with: $0) }
+                }
+            }
+        }
+    }
+
+    @Test func pgsRejectsOversizedObjectsAndNonOverlappingCrop() {
+        // 11-byte PGS object segment declaring 65535 x 65535 dimensions must be rejected.
+        var parser = PGSParser()
+        // Presentation segment (0x16, 11 bytes)
+        let pcs: [UInt8] = [0x16, 0x00, 0x0B, 0x07, 0x80, 0x04, 0x38, 0x10, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00]
+        // Object definition segment (0x15, 11 bytes): id=1, ver=0, flags=0xC0 (first+last), len=4, w=65535, h=65535
+        let ods: [UInt8] = [0x15, 0x00, 0x0B, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x00, 0x04, 0xFF, 0xFF, 0xFF, 0xFF]
+        let end: [UInt8] = [0x80, 0x00, 0x00]
+        parser.append(payload: pcs + ods + end, ticks: 0)
+        let sets = parser.finish()
+        #expect(sets.count == 1)
+        #expect(sets[0].objects[1] == nil)
+
+        // Non-overlapping crop rect must return empty pixels rather than trapping on CGRect.null.
+        let bitmap = PGSBitmap(
+            object: PGSObject(width: 10, height: 10, rle: []),
+            palette: [UInt32](repeating: 0xFFFFFFFF, count: 256),
+            isHighDefinition: true,
+            x: 0, y: 0,
+            crop: CGRect(x: 50, y: 50, width: 10, height: 10)
+        )
+        #expect(bitmap.pixels().isEmpty)
+        #expect(bitmap.makeImage() == nil)
+    }
+
+    @Test func webVTTSanitizerIsLinearOnRepeatedAngleBrackets() {
+        let evil = String(repeating: "<", count: 200_000)
+        let started = ContinuousClock.now
+        let out = WebVTT.cueText(payload: Array(evil.utf8), format: .subRip)
+        let elapsed = ContinuousClock.now - started
+        #expect(out != nil)
+        #expect(elapsed < .seconds(2))
+    }
+
+    @Test func parserOverflowAndDoSGuardsHold() async throws {
+        // ExternalSubtitle timestamp overflow
+        #expect(ExternalSubtitleParser.timestamp("999999999999:00:00.000") == nil)
+
+        // SegmentPlan.rescale overflow and zero-denominator safety
+        #expect(SegmentPlan.rescale(Int64.max, Rational(num: 1000, den: 1), Rational(num: 1, den: 10_000_000)) == Int64.max)
+        #expect(SegmentPlan.rescale(Int64.min, Rational(num: 1000, den: 1), Rational(num: 1, den: 10_000_000)) == Int64.min)
+        #expect(SegmentPlan.rescale(100, Rational(num: 1, den: 0), .ticks) == 0)
+
+        // FLACFrameHeader extreme frame numbers
+        #expect(FLACFrameHeader.utf8Coded(UInt64.max).count == 7)
+        #expect(FLACFrameHeader.renumber([0xFF, 0xF8, 0x69, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], frameNumber: UInt64(1) << 40) == nil)
+
+        // Trickplay dimension cap & out-of-order fragment index check
+        let hugeTrickplay = Trickplay(width: 70_000, height: 180, tileWidth: 10, tileHeight: 10, interval: 1000, bandwidth: 0, sheets: [URL(string: "http://example.com/0.jpg")!])
+        #expect(hugeTrickplay.problem != nil)
+        let validTrickplay = Trickplay(width: 320, height: 180, tileWidth: 10, tileHeight: 10, interval: 1000, bandwidth: 0, sheets: [URL(string: "http://example.com/0.jpg")!])
+        let rendition = try #require(TrickplayRendition(validTrickplay, duration: 10, originSeconds: 0, headers: [:], logger: Logger(label: "test")))
+        await #expect(throws: EnhancedPlayerError.self) {
+            _ = try await rendition.fragment(Int.max)
+        }
+
+        // TrickplaySlotGrid huge gap does not spin
+        let started = ContinuousClock.now
+        let kf = KeyframeIndex(timestamps: [-10_000_000_000, 0, 10_000], positions: [0, 100, 200], timeBase: Rational(num: 1, den: 1000), usesDecodeTimestamps: false, presentationOffset: 0)
+        let grid = TrickplaySlotGrid(keyframes: kf, duration: 10, originSeconds: 0)
+        #expect(grid.count == 3)
+        #expect(ContinuousClock.now - started < .seconds(1))
+
+        // KeyframeThumbnailDecoder.targetSize with extreme SAR & Int.max
+        let target = KeyframeThumbnailDecoder.targetSize(width: 1920, height: 1080, sampleAspect: Rational(num: Int32.max, den: 1), maxWidth: Int.max, maxHeight: 360)
+        #expect(target.width <= 4096 && target.height <= 360)
+
+        // HEVCConfigurationRecord rejects > 256 parameter set NALs without UInt8 trap
+        var emptyHVCC = [UInt8](repeating: 0, count: 23)
+        emptyHVCC[0] = 1
+        emptyHVCC[21] = 0 // lengthSize = 1
+        emptyHVCC[22] = 0 // 0 arrays
+        var sample: [UInt8] = []
+        // 300 VPS (type 32 -> 0x40), 1 SPS (type 33 -> 0x42), 1 PPS (type 34 -> 0x44)
+        for _ in 0..<300 { sample += [1, 0x40] }
+        sample += [1, 0x42, 1, 0x44]
+        let filled = sample.withUnsafeBufferPointer { HEVCConfigurationRecord.filling(emptyHVCC, from: $0) }
+        #expect(filled == nil)
+    }
+
+    @Test func sessionCacheSetsPrivatePermissionsAndIgnoresLockSymlinks() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("ENP-sec-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let session = try SessionDirectory(base: base)
+        defer { session.remove() }
+
+        let dirPerms = try FileManager.default.attributesOfItem(atPath: session.url.path)[.posixPermissions] as? Int
+        #expect(dirPerms == 0o700)
+
+        let lockPath = base.appendingPathComponent(session.url.lastPathComponent + SessionCache.lockSuffix).path
+        let lockPerms = try FileManager.default.attributesOfItem(atPath: lockPath)[.posixPermissions] as? Int
+        #expect(lockPerms == 0o600)
+
+        // A planted symlink named <UUID>.lock must not be followed or modified by removeStale.
+        let target = FileManager.default.temporaryDirectory.appendingPathComponent("ENP-sec-target-\(UUID().uuidString)")
+        try Data("UNTAMPERED".utf8).write(to: target)
+        defer { try? FileManager.default.removeItem(at: target) }
+
+        let fakeUUID = UUID().uuidString
+        let fakeDir = base.appendingPathComponent(fakeUUID, isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeDir, withIntermediateDirectories: true)
+        let symlinkLock = base.appendingPathComponent(fakeUUID + SessionCache.lockSuffix)
+        try FileManager.default.createSymbolicLink(at: symlinkLock, withDestinationURL: target)
+
+        _ = SessionCache.removeStale(in: base)
+        #expect(try Data(contentsOf: target) == Data("UNTAMPERED".utf8))
+        #expect(FileManager.default.fileExists(atPath: fakeDir.path))
+    }
+
+    private static func rawHTTPStatus(port: Int, request: String) async throws -> Int {
+        let conn = NWConnection(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: UInt16(port))!, using: .tcp)
+        conn.start(queue: .global())
+        defer { conn.cancel() }
+        conn.send(content: Data(request.utf8), completion: .idempotent)
+        let data: Data = try await withCheckedThrowingContinuation { continuation in
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, error in
+                if let error { continuation.resume(throwing: error) } else { continuation.resume(returning: data ?? Data()) }
+            }
+        }
+        let firstLine = String(decoding: data, as: UTF8.self).components(separatedBy: "\r\n").first ?? ""
+        return Int(firstLine.split(separator: " ").dropFirst().first ?? "0") ?? 0
+    }
+
+    private static func makeTinyMP4() throws -> Data {
+        let video = VideoTrack(
+            streamIndex: 0, codec: .h264, timeBase: Rational(num: 1, den: 1000),
+            width: 64, height: 64, frameRate: 24, frameDuration: 42, reorderDepth: 0,
+            bitRate: nil, range: .sdr, dolbyVision: nil, extradata: PlaceholderVideo.sdr.record,
+            profile: PlaceholderVideo.sdr.profile, level: PlaceholderVideo.sdr.level
+        )
+        let writer = try FragmentedMP4Writer { try PlaceholderVideo.configure($0, video: video) }
+        let pkt = try PlaceholderVideo.packet(for: video)
+        pkt.pts = 0; pkt.dts = 0; pkt.duration = 42
+        try writer.write(pkt)
+        let initData = try writer.flush()
+        let frag = try writer.flush()
+        return initData + frag
+    }
 }
 
 /// Minimal loopback HTTP server that records raw request heads.
@@ -346,6 +571,7 @@ private final class HeaderCapturingServer: @unchecked Sendable {
         case serveFile(Data)
         case serveOK(Data)
         case redirect(to: URL)
+        case raw(Data)
     }
 
     private let mode: Mode
@@ -416,6 +642,8 @@ private final class HeaderCapturingServer: @unchecked Sendable {
             return Data("HTTP/1.1 302 Found\r\nLocation: \(target.absoluteString)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
         case .serveOK(let body):
             return Data("HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8) + body
+        case .raw(let bytes):
+            return bytes
         case .serveFile(let file):
             let line = head.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("range: bytes=") } ?? "range: bytes=0-"
             let spec = line.dropFirst("range: bytes=".count).split(separator: "-", omittingEmptySubsequences: false)

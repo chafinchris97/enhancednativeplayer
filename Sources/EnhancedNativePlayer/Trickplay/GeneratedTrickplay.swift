@@ -44,21 +44,29 @@ struct TrickplaySlotGrid: Sendable {
             return
         }
 
-        let presSeconds: [Double] = (0..<count).map { tb.seconds(keyframes.timestamps[$0] + shift) }
+        let presSeconds: [Double] = (0..<count).map { i in
+            let (ts, overflow) = keyframes.timestamps[i].addingReportingOverflow(shift)
+            return tb.seconds(overflow ? keyframes.timestamps[i] : ts)
+        }
         let startSeconds = presSeconds[0]
         let endSeconds = max(startSeconds, originSeconds + duration)
 
         var chosenKeyframeIndices: [Int] = [0]
         var nextTarget = startSeconds + interval
         var cursor = 0
-        while nextTarget <= endSeconds + 0.001 {
+        while cursor + 1 < count, nextTarget <= endSeconds + 0.001 {
             while cursor + 1 < count, presSeconds[cursor + 1] <= nextTarget + 0.001 {
                 cursor += 1
             }
             if cursor != chosenKeyframeIndices.last {
                 chosenKeyframeIndices.append(cursor)
             }
-            nextTarget += interval
+            if cursor + 1 < count, presSeconds[cursor + 1] > nextTarget + interval {
+                // Jump over empty multi-interval gaps instead of stepping linearly.
+                nextTarget = presSeconds[cursor + 1]
+            } else {
+                nextTarget += interval
+            }
         }
         // Include the last keyframe if it lies meaningfully past the last chosen slot.
         if let lastChosen = chosenKeyframeIndices.last, lastChosen < count - 1,
@@ -1055,11 +1063,16 @@ private final class KeyframeFetchWorker {
         throw EnhancedPlayerError.ffmpeg(operation: "trickplay_decode", code: -1, message: "could not decode keyframe \(slot.keyframeIndex)")
     }
 
+    private static let maxDirectSampleBytes: Int32 = 32 << 20
+
     private func decodeSlot(keyframeIndex: Int, pos: Int64, size: Int32, timestamp: Int64, token: CancellationToken) throws -> Data? {
-        if usesDirectMP4, pos >= 0, size > 0 {
-            let bytes = try fetcher.read(offset: pos, end: pos + Int64(size), token: token)
-            if let jpeg = decoder.jpeg(from: bytes, targetSize: targetSize) {
-                return jpeg
+        if usesDirectMP4, pos >= 0, size > 0, size <= Self.maxDirectSampleBytes {
+            let (end, overflow) = pos.addingReportingOverflow(Int64(size))
+            if !overflow {
+                let bytes = try fetcher.read(offset: pos, end: end, token: token)
+                if let jpeg = decoder.jpeg(from: bytes, targetSize: targetSize) {
+                    return jpeg
+                }
             }
         }
         if demuxer == nil {
@@ -1179,11 +1192,16 @@ private final class RawKeyframeFetchWorker {
         fetcher.close()
     }
 
+    private static let maxDirectSampleBytes: Int32 = 32 << 20
+
     func packetBytes(forSlot slotIndex: Int, token: CancellationToken) throws -> Data {
         let slot = grid.slots[slotIndex]
-        if usesDirectMP4, slot.position >= 0, slot.size > 0 {
-            let bytes = try fetcher.read(offset: slot.position, end: slot.position + Int64(slot.size), token: token)
-            if !bytes.isEmpty { return bytes }
+        if usesDirectMP4, slot.position >= 0, slot.size > 0, slot.size <= Self.maxDirectSampleBytes {
+            let (end, overflow) = slot.position.addingReportingOverflow(Int64(slot.size))
+            if !overflow {
+                let bytes = try fetcher.read(offset: slot.position, end: end, token: token)
+                if !bytes.isEmpty { return bytes }
+            }
         }
         if demuxer == nil {
             let opened = try Demuxer(file: file, smallRange: fetcher, initialWindow: initialWindow, token: token)

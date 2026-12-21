@@ -31,8 +31,12 @@ struct ASSFont: Sendable {
 enum ASSTime {
     /// 100 ns ticks to the nearest millisecond, the unit libass keeps time in.
     static func milliseconds(ticks: Int64) -> Int64 {
-        let shifted = ticks + 5_000
-        return shifted >= 0 ? shifted / 10_000 : -((-shifted + 9_999) / 10_000)
+        let (shifted, overflow) = ticks.addingReportingOverflow(5_000)
+        if overflow { return ticks >= 0 ? Int64.max / 10_000 : Int64.min / 10_000 }
+        if shifted >= 0 { return shifted / 10_000 }
+        let (neg, negOverflow) = shifted.subtractingReportingOverflow(9_999)
+        if negOverflow { return Int64.min / 10_000 }
+        return neg / 10_000
     }
 
     private static let standardRates: [Double] = [24000.0 / 1001, 24, 25, 30000.0 / 1001, 30, 48, 50, 60000.0 / 1001, 60]
@@ -78,21 +82,30 @@ enum ASSEventReader {
 /// open reads anyway, so this costs no extra download once the blocks are cached.
 enum ASSFontReader {
     private static let fontExtensions: Set<String> = ["ttf", "otf", "ttc", "otc", "pfb", "pfa"]
+    private static let maxFontBytes = 16 << 20
+    private static let maxTotalFontBytes = 64 << 20
+    private static let maxFonts = 64
 
     static func read(file: RemoteFile, token: CancellationToken) throws -> [ASSFont] {
         let demuxer = try Demuxer(file: file, token: token, findStreamInfo: false, role: .subtitles)
         var fonts: [ASSFont] = []
+        var totalBytes = 0
         for index in 0..<demuxer.streamCount {
+            guard fonts.count < maxFonts else { break }
             let stream = try demuxer.stream(index)
             let par = stream.codecpar
-            guard par.pointee.codec_type == AVMEDIA_TYPE_ATTACHMENT, par.pointee.extradata_size > 0 else { continue }
+            let size = Int(par.pointee.extradata_size)
+            guard par.pointee.codec_type == AVMEDIA_TYPE_ATTACHMENT,
+                  size > 0, size <= maxFontBytes, totalBytes + size <= maxTotalFontBytes else { continue }
             let name = stream.metadata("filename") ?? "attachment\(index)"
             let mime = stream.metadata("mimetype")?.lowercased() ?? ""
             let isFont = par.pointee.codec_id == AV_CODEC_ID_TTF || par.pointee.codec_id == AV_CODEC_ID_OTF
                 || mime.contains("font") || mime.contains("truetype") || mime.contains("opentype")
                 || fontExtensions.contains((name as NSString).pathExtension.lowercased())
             guard isFont else { continue }
-            fonts.append(ASSFont(name: name, data: par.extradataBytes))
+            let bytes = par.extradataBytes
+            totalBytes += bytes.count
+            fonts.append(ASSFont(name: name, data: bytes))
         }
         return fonts
     }

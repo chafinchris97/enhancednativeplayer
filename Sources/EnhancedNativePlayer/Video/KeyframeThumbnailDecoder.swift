@@ -64,12 +64,15 @@ final class KeyframeThumbnailDecoder {
     /// Even pixel dimensions preserving display aspect (`sampleAspect`) inside `maxWidth × maxHeight`,
     /// never upscaling beyond the source display size.
     static func targetSize(width: Int, height: Int, sampleAspect: Rational, maxWidth: Int, maxHeight: Int) -> (width: Int, height: Int) {
-        let sar = sampleAspect.isValid ? sampleAspect.doubleValue : 1.0
-        let displayWidth = max(2.0, Double(width) * sar)
-        let displayHeight = max(2.0, Double(height))
-        let scale = min(1.0, min(Double(maxWidth) / displayWidth, Double(maxHeight) / displayHeight))
-        let outW = max(2, Int((displayWidth * scale / 2.0).rounded()) * 2)
-        let outH = max(2, Int((displayHeight * scale / 2.0).rounded()) * 2)
+        let boundedMaxW = min(max(2, maxWidth), 4096)
+        let boundedMaxH = min(max(2, maxHeight), 4096)
+        let rawSar = sampleAspect.isValid ? sampleAspect.doubleValue : 1.0
+        let sar = rawSar.isFinite ? min(max(rawSar, 0.1), 10.0) : 1.0
+        let displayWidth = max(2.0, Double(max(2, width)) * sar)
+        let displayHeight = max(2.0, Double(max(2, height)))
+        let scale = min(1.0, min(Double(boundedMaxW) / displayWidth, Double(boundedMaxH) / displayHeight))
+        let outW = min(boundedMaxW, max(2, Int((displayWidth * scale / 2.0).rounded()) * 2))
+        let outH = min(boundedMaxH, max(2, Int((displayHeight * scale / 2.0).rounded()) * 2))
         return (outW, outH)
     }
 

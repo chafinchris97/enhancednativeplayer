@@ -50,7 +50,7 @@ enum ExternalSubtitleLoader {
         let content = try ExternalSubtitleParser.parse(data, fileExtension: subtitle.url.pathExtension, url: subtitle.url)
         var fonts: [ASSFont] = []
         if case .ass = content {
-            for url in subtitle.fonts {
+            for url in subtitle.fonts.prefix(64) {
                 fonts.append(ASSFont(name: url.lastPathComponent, data: Array(try await fetch(url, headers: headers, originURL: originURL))))
             }
         }
@@ -264,7 +264,7 @@ enum ExternalSubtitleParser {
               let seconds = Int64(secondsParts[0]), seconds < 60,
               let minutes = Int64(parts[parts.count - 2]),
               let hours = parts.count == 3 ? Int64(parts[0]) : 0,
-              hours >= 0, minutes >= 0
+              hours >= 0, hours <= 99_999, minutes >= 0, minutes <= 999_999
         else { return nil }
         var fraction: Int64 = 0
         if secondsParts.count == 2 {

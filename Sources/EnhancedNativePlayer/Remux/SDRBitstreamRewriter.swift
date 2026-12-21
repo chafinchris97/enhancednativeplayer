@@ -49,10 +49,12 @@ struct SDRBitstreamRewriter: Sendable {
             } else if length > 0, Self.isSPS(nal[0], codec: codec) {
                 let original = Array(nal)
                 let sps = Self.rewriteSPS(original, codec: codec)
-                if sps != original, out == nil { out = Array(packet[0..<offset]) }
+                let maxLength = lengthSize < 4 ? (1 << (8 * lengthSize)) - 1 : Int(UInt32.max)
+                let chosen = sps.count <= maxLength ? sps : original
+                if chosen != original, out == nil { out = Array(packet[0..<offset]) }
                 if out != nil {
-                    for i in (0..<lengthSize).reversed() { out!.append(UInt8(truncatingIfNeeded: sps.count >> (8 * i))) }
-                    out!.append(contentsOf: sps)
+                    for i in (0..<lengthSize).reversed() { out!.append(UInt8(truncatingIfNeeded: chosen.count >> (8 * i))) }
+                    out!.append(contentsOf: chosen)
                 }
             } else if out != nil {
                 out!.append(contentsOf: packet[offset..<start + length])
@@ -107,9 +109,10 @@ struct SDRBitstreamRewriter: Sendable {
                 offset += length
                 guard !dropped else { continue }
                 let rewritten = type == 33 ? rewriteSPS(nal, codec: .hevc) : nal
-                out.append(UInt8(rewritten.count >> 8))
-                out.append(UInt8(truncatingIfNeeded: rewritten.count))
-                out.append(contentsOf: rewritten)
+                let chosen = rewritten.count <= Int(UInt16.max) ? rewritten : nal
+                out.append(UInt8(chosen.count >> 8))
+                out.append(UInt8(truncatingIfNeeded: chosen.count))
+                out.append(contentsOf: chosen)
             }
         }
         out[22] = arrays
@@ -125,11 +128,13 @@ struct SDRBitstreamRewriter: Sendable {
             let length = Int(x[offset]) << 8 | Int(x[offset + 1])
             offset += 2
             guard offset + length <= x.count else { return nil }
-            let rewritten = rewriteSPS(Array(x[offset..<offset + length]), codec: .h264)
+            let original = Array(x[offset..<offset + length])
+            let rewritten = rewriteSPS(original, codec: .h264)
+            let chosen = rewritten.count <= Int(UInt16.max) ? rewritten : original
             offset += length
-            out.append(UInt8(rewritten.count >> 8))
-            out.append(UInt8(truncatingIfNeeded: rewritten.count))
-            out.append(contentsOf: rewritten)
+            out.append(UInt8(chosen.count >> 8))
+            out.append(UInt8(truncatingIfNeeded: chosen.count))
+            out.append(contentsOf: chosen)
         }
         out.append(contentsOf: x[offset...])
         return (out, Int(x[4] & 3) + 1)

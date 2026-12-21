@@ -8,7 +8,12 @@ struct SubtitleGrid: Sendable, Equatable {
     /// Length of the playlist timeline in 100 ns ticks.
     let totalTicks: Int64
 
-    var count: Int { max(1, Int((totalTicks + Self.segmentTicks - 1) / Self.segmentTicks)) }
+    var count: Int {
+        guard totalTicks > 0 else { return 1 }
+        let q = totalTicks / Self.segmentTicks
+        let r = totalTicks % Self.segmentTicks
+        return max(1, Int(r > 0 ? q + 1 : q))
+    }
 
     func startTicks(of index: Int) -> Int64 { Int64(index) * Self.segmentTicks }
 
@@ -64,7 +69,8 @@ enum WebVTT {
     }
 
     static func timestamp(_ ticks: Int64) -> String {
-        let milliseconds = (ticks + 5_000) / 10_000
+        let clamped = max(0, min(ticks, Int64.max - 5_000))
+        let milliseconds = (clamped + 5_000) / 10_000
         return String(format: "%02lld:%02lld:%02lld.%03lld", milliseconds / 3_600_000, milliseconds / 60_000 % 60, milliseconds / 1000 % 60, milliseconds % 1000)
     }
 
@@ -108,23 +114,49 @@ enum WebVTT {
     }
 
     /// Escapes what WebVTT reserves. With `keepingTags`, `<b>`, `<i>` and `<u>` stay and
-    /// any other tag (SRT's `<font>`) goes.
+    /// any other tag (SRT's `<font>`) goes. Scans at most `maxTagLength` characters after `<`
+    /// (stopping at `<` or newline) so crafted inputs cannot trigger O(N²) scanning.
     private static func sanitized(_ text: String, keepingTags: Bool) -> String {
+        let maxTagLength = 64
         var result = ""
-        var rest = Substring(text)
-        while let first = rest.first {
-            rest = rest.dropFirst()
-            switch first {
-            case "&": result += "&amp;"
-            case ">": result += "&gt;"
+        result.reserveCapacity(text.count)
+        var index = text.startIndex
+        while index < text.endIndex {
+            let ch = text[index]
+            let next = text.index(after: index)
+            switch ch {
+            case "&":
+                result += "&amp;"
+                index = next
+            case ">":
+                result += "&gt;"
+                index = next
             case "<":
-                if keepingTags, let close = rest.firstIndex(of: ">"), let tag = tag(rest[..<close]) {
-                    result += tag
-                    rest = rest[rest.index(after: close)...]
-                } else {
-                    result += "&lt;"
+                if keepingTags {
+                    var scan = next
+                    var steps = 0
+                    var close: String.Index?
+                    while scan < text.endIndex, steps < maxTagLength {
+                        let c = text[scan]
+                        if c == ">" {
+                            close = scan
+                            break
+                        }
+                        if c == "<" || c == "\n" || c == "\r" { break }
+                        scan = text.index(after: scan)
+                        steps += 1
+                    }
+                    if let close, let tag = tag(text[next..<close]) {
+                        result += tag
+                        index = text.index(after: close)
+                        continue
+                    }
                 }
-            default: result.append(first)
+                result += "&lt;"
+                index = next
+            default:
+                result.append(ch)
+                index = next
             }
         }
         return result

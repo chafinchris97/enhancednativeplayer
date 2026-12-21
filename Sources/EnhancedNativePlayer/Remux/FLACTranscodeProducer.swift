@@ -118,7 +118,9 @@ struct FLACTranscodeProducer: SegmentProducer {
                 let out = packet.clone()
                 packet.unref()
                 let block = (out.pts - origin) / blockSize
-                out.withData { FLACFrameHeader.renumber($0, frameNumber: UInt64(block)) }
+                if block >= 0, block < (1 << 31) {
+                    out.withData { FLACFrameHeader.renumber($0, frameNumber: UInt64(block)) }
+                }
                 while current + 1 < plan.count, block >= firstBlock[current + 1] { current += 1 }
                 out.pts = sampleTB.rescale(out.pts + offset, to: outTB)
                 out.dts = out.pts
@@ -166,19 +168,50 @@ struct FLACTranscodeProducer: SegmentProducer {
             } else if position > fifo.end {
                 fifo.appendSilence(Int(min(position - fifo.end, Int64(format.sampleRate) * 10)))
             } else if position < fifo.end {
-                let overlap = Int(fifo.end - position) * format.bytesPerFrame
-                bytes = overlap >= bytes.count ? Data() : bytes.subdata(in: overlap..<bytes.count)
+                let (delta, overflow) = fifo.end.subtractingReportingOverflow(position)
+                if overflow || delta >= Int64(bytes.count / max(1, format.bytesPerFrame)) {
+                    bytes = Data()
+                } else {
+                    let overlap = Int(delta) * format.bytesPerFrame
+                    bytes = overlap >= bytes.count ? Data() : bytes.subdata(in: overlap..<bytes.count)
+                }
             }
             fifo.append(bytes)
             expected = fifo.end
 
             // Lead-in before the run's first block (the seek preroll) is dropped. A
-            // track that starts late is padded so blocks stay on the grid.
+            // track that starts late is padded so blocks stay on the grid (capped at 10 s).
             if fifo.start < startSample {
                 fifo.drop(Int(min(Int64(fifo.count), startSample - fifo.start)))
             }
+            let maxSilence = Int64(format.sampleRate) * 10
             if nextBlock == startBlock, fifo.count > 0, fifo.start > startSample {
-                fifo.prependSilence(Int(fifo.start - startSample))
+                let gap = fifo.start - startSample
+                if gap <= maxSilence {
+                    fifo.prependSilence(Int(gap))
+                } else {
+                    let alignedBlock = max(startBlock, (fifo.start - origin) / blockSize)
+                    nextBlock = alignedBlock
+                    let targetStart = origin + alignedBlock * blockSize
+                    if fifo.start > targetStart {
+                        fifo.prependSilence(Int(min(fifo.start - targetStart, blockSize)))
+                    }
+                }
+            }
+            let expectedStart = origin + nextBlock * blockSize
+            if fifo.count > 0, fifo.start != expectedStart {
+                // Re-align if timestamps drifted off the block grid, avoiding unbounded FIFO growth.
+                if fifo.start < expectedStart {
+                    fifo.drop(Int(min(Int64(fifo.count), expectedStart - fifo.start)))
+                } else if fifo.start - expectedStart <= maxSilence {
+                    fifo.prependSilence(Int(fifo.start - expectedStart))
+                } else {
+                    nextBlock = max(nextBlock, (fifo.start - origin) / blockSize)
+                    let alignedStart = origin + nextBlock * blockSize
+                    if fifo.start > alignedStart {
+                        fifo.prependSilence(Int(min(fifo.start - alignedStart, blockSize)))
+                    }
+                }
             }
             while fifo.start == origin + nextBlock * blockSize, Int64(fifo.count) >= blockSize {
                 try encode(samples: Int(blockSize))
@@ -221,6 +254,7 @@ struct FLACTranscodeProducer: SegmentProducer {
 /// header CRC-8 and the frame CRC-16 are recomputed.
 enum FLACFrameHeader {
     static func renumber(_ frame: [UInt8], frameNumber: UInt64) -> [UInt8]? {
+        guard frameNumber < (UInt64(1) << 36) else { return nil }
         guard frame.count > 8, frame[0] == 0xFF, frame[1] == 0xF8 else { return nil }
         let codedLength: Int
         switch frame[4] {
@@ -256,16 +290,17 @@ enum FLACFrameHeader {
     }
 
     static func utf8Coded(_ value: UInt64) -> [UInt8] {
-        if value < 0x80 { return [UInt8(value)] }
+        let clamped = min(value, (UInt64(1) << 36) - 1)
+        if clamped < 0x80 { return [UInt8(clamped)] }
         var length = 2
-        while length < 7, value >= (UInt64(1) << (5 * length + 1)) { length += 1 }
+        while length < 7, clamped >= (UInt64(1) << (5 * length + 1)) { length += 1 }
         var bytes = [UInt8](repeating: 0x80, count: length)
-        var v = value
+        var v = clamped
         for i in stride(from: length - 1, to: 0, by: -1) {
             bytes[i] = 0x80 | UInt8(v & 0x3F)
             v >>= 6
         }
-        bytes[0] = UInt8((0xFF00 >> length) & 0xFF) | UInt8(v)
+        bytes[0] = UInt8((0xFF00 >> length) & 0xFF) | UInt8(truncatingIfNeeded: v)
         return bytes
     }
 

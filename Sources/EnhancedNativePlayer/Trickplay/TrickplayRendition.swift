@@ -127,8 +127,8 @@ final class TrickplayRendition: IFrameRendition, Sendable {
 
     /// `iframe_{index}.mp4`
     func fragment(_ index: Int) async throws -> Data {
-        let (sheet, tile) = self.index.thumbnail(atFileSeconds: Double(index) + originSeconds)
         guard (0..<entryCount).contains(index) else { throw EnhancedPlayerError.segmentOutOfRange(index) }
+        let (sheet, tile) = self.index.thumbnail(atFileSeconds: Double(index) + originSeconds)
         let jpeg = try await tiles.jpeg(sheet: sheet, tile: tile)
         let timescale = Double(MotionJPEGFragments.timescale)
         let start = startTime + UInt64(index) * UInt64(timescale)
@@ -154,11 +154,15 @@ actor TrickplayTileStore {
         case ready([Data])
     }
 
+    private static let maxCacheBytes = 32 << 20
+
     private let index: TrickplayIndex
     private let headers: [String: String]
     private let originURL: URL?
     private let logger: Logger
     private var sheets: [Int: Sheet] = [:]
+    private var readyOrder: [Int] = []
+    private var readyBytes = 0
 
     init(index: TrickplayIndex, headers: [String: String], originURL: URL? = nil, logger: Logger) {
         self.index = index
@@ -196,6 +200,8 @@ actor TrickplayTileStore {
         while true {
             switch sheets[sheet] {
             case .ready(let stills):
+                if let pos = readyOrder.lastIndex(of: sheet) { readyOrder.remove(at: pos) }
+                readyOrder.append(sheet)
                 return .ready(stills)
             case .cutting(let decoded, _):
                 return .decoded(decoded)
@@ -226,8 +232,18 @@ actor TrickplayTileStore {
     private func cutAll(_ sheet: Int, _ decoded: DecodedSheet, started: ContinuousClock.Instant) async {
         do {
             let stills = try await runBlocking(label: "ENP.trickplay") { try decoded.stills() }
+            let bytes = stills.reduce(0) { $0 + $1.count }
             sheets[sheet] = .ready(stills)
-            logger.info("Trickplay sheet \(sheet): \(stills.count) thumbnails, \(stills.reduce(0) { $0 + $1.count } / 1024) KB, in \((ContinuousClock.now - started).formatted(.units(allowed: [.milliseconds])))")
+            if let pos = readyOrder.lastIndex(of: sheet) { readyOrder.remove(at: pos) }
+            readyOrder.append(sheet)
+            readyBytes += bytes
+            while readyBytes > Self.maxCacheBytes, readyOrder.count > 1 {
+                let oldest = readyOrder.removeFirst()
+                if case .ready(let evicted) = sheets.removeValue(forKey: oldest) {
+                    readyBytes -= evicted.reduce(0) { $0 + $1.count }
+                }
+            }
+            logger.info("Trickplay sheet \(sheet): \(stills.count) thumbnails, \(bytes / 1024) KB, in \((ContinuousClock.now - started).formatted(.units(allowed: [.milliseconds])))")
         } catch {
             sheets[sheet] = nil
             logger.error("Trickplay sheet \(sheet): \(error.logDescription)")
@@ -258,9 +274,25 @@ actor TrickplayTileStore {
         /// rows it fills ends at its last whole thumbnail.
         let count: Int
 
+        private static let maxSheetDimension = 16_384
+        private static let maxSheetPixels = 64_000_000
+
         init(_ data: Data, layout: SheetLayout) throws {
-            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+                throw CutError.undecodable
+            }
+            if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+               let pixelW = properties[kCGImagePropertyPixelWidth] as? Int,
+               let pixelH = properties[kCGImagePropertyPixelHeight] as? Int {
+                guard pixelW > 0, pixelH > 0,
+                      pixelW <= Self.maxSheetDimension, pixelH <= Self.maxSheetDimension,
+                      pixelW * pixelH <= Self.maxSheetPixels else {
+                    throw CutError.undecodable
+                }
+            }
+            guard let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
+                  image.width <= Self.maxSheetDimension, image.height <= Self.maxSheetDimension,
+                  image.width * image.height <= Self.maxSheetPixels
             else { throw CutError.undecodable }
             var count = 0
             while count < layout.count, Self.rect(count, layout).maxX <= CGFloat(image.width), Self.rect(count, layout).maxY <= CGFloat(image.height) {

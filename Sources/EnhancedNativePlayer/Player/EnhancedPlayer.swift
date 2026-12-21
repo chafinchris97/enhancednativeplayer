@@ -237,6 +237,10 @@ public final class EnhancedPlayer {
         chapters = []
         chapterPictures = [:]
         chapterPicturesAsked = []
+        artworkLoads.values.forEach { $0.cancel() }
+        artworkLoads = [:]
+        artworkCache = [:]
+        failedArtwork = []
         audioTracks = []
         subtitleTracks = []
         audioSelection = nil

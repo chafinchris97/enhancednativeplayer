@@ -25,6 +25,7 @@ enum HEVCConfigurationRecord {
             offset = start + length
         }
         guard types.allSatisfy({ sets[$0] != nil }) else { return nil }
+        guard types.allSatisfy({ (sets[$0]?.count ?? 0) <= 256 }) else { return nil }
 
         var out = Array(record[0..<22])
         out.append(UInt8(types.count))

@@ -26,8 +26,10 @@ final class SegmentEmitter {
     private var open: SegmentFile?
     /// The decode time the current fragment starts at.
     private var fragmentStart: Int64?
+    private var fragmentBytes = 0
     private var fragments = 0
     private static let fragmentSeconds = 0.5
+    private static let maxFragmentBytes = 16 << 20
 
     init(writer: FragmentedMP4Writer, run: RemuxRun, segmentCount: Int) {
         self.writer = writer
@@ -49,7 +51,7 @@ final class SegmentEmitter {
             if segment != previousSegment {
                 try finish(previousSegment, next: segment)
                 try run.waitForWindow(before: segment)
-            } else if let start = fragmentStart, timeBase.seconds(packet.dts - start) >= Self.fragmentSeconds {
+            } else if fragmentBytes >= Self.maxFragmentBytes || (fragmentStart.map({ timeBase.seconds(packet.dts - $0) >= Self.fragmentSeconds }) ?? false) {
                 try writeFragment(segment)
             }
         } else {
@@ -73,6 +75,7 @@ final class SegmentEmitter {
 
     private func write(_ packet: Packet) throws {
         try writer.write(packet)
+        fragmentBytes += max(0, Int(packet.pointer.pointee.size))
         if fragmentStart == nil { fragmentStart = packet.dts }
         if !wroteInit {
             // The first flush with delay_moov emits ftyp+moov only. The init segment is
@@ -99,6 +102,7 @@ final class SegmentEmitter {
         Self.setSequenceNumber(&fragment, UInt32(truncatingIfNeeded: (segment + 1) << Self.sequenceBits + min(fragments, 1 << Self.sequenceBits - 1)))
         fragments += 1
         fragmentStart = nil
+        fragmentBytes = 0
         if let open {
             try open.append(fragment)
         } else {

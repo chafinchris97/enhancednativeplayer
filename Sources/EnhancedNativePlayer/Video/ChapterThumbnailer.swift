@@ -88,7 +88,7 @@ final class ChapterThumbnailer {
             width: video.width,
             height: video.height,
             sampleAspect: video.sampleAspect,
-            maxWidth: Int.max,
+            maxWidth: Self.height * 4,
             maxHeight: Self.height
         )
     }
@@ -102,8 +102,13 @@ final class ChapterThumbnailer {
     /// in or before it decodes.
     func picture(for range: Range<Duration>) -> Data? {
         autoreleasepool {
-            let start = Int64((range.lowerBound.timeInterval * 1e7).rounded())
-            let end = Int64((range.upperBound.timeInterval * 1e7).rounded())
+            let startDouble = (range.lowerBound.timeInterval * 1e7).rounded()
+            let endDouble = (range.upperBound.timeInterval * 1e7).rounded()
+            guard startDouble.isFinite, endDouble.isFinite,
+                  abs(startDouble) < Double(Int64.max / 2),
+                  abs(endDouble) < Double(Int64.max / 2) else { return nil }
+            let start = Int64(startDouble)
+            let end = Int64(endDouble)
             var candidates: [Int] = []
             var from = start
             while candidates.count < Self.attempts {
@@ -138,18 +143,23 @@ final class ChapterThumbnailer {
         return low
     }
 
+    private static let maxDirectSampleBytes: Int64 = 32 << 20
+
     /// Reads keyframe `index` (exact MP4 byte range or demuxer seek) and decodes it alone.
     private func decodeKeyframe(_ index: Int) -> (buffer: CVPixelBuffer, brightness: Double)? {
         if usesDirectSamples, index < positions.count, index < sizes.count {
             let pos = positions[index]
             let size = Int64(sizes[index])
-            if pos >= 0, size > 0 {
-                do {
-                    let bytes = try fetcher.read(offset: pos, end: pos + size, token: token)
-                    if let decoded = decoder.decodeAndMeasure(bytes) { return decoded }
-                } catch {
-                    if !token.isCancelled { logger.debug("Chapter picture: keyframe \(index) not read directly: \(error)") }
-                    return nil
+            if pos >= 0, size > 0, size <= Self.maxDirectSampleBytes {
+                let (end, overflow) = pos.addingReportingOverflow(size)
+                if !overflow {
+                    do {
+                        let bytes = try fetcher.read(offset: pos, end: end, token: token)
+                        if let decoded = decoder.decodeAndMeasure(bytes) { return decoded }
+                    } catch {
+                        if !token.isCancelled { logger.debug("Chapter picture: keyframe \(index) not read directly: \(error)") }
+                        return nil
+                    }
                 }
             }
         }

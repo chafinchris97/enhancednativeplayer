@@ -158,14 +158,17 @@ make_framework() {
 	esac
 	mkdir -p "$contents/Headers" "$contents/Modules" "$resources"
 
-	inputs=""
-	for slice in "$@"; do
-		inputs="$inputs $(dylib "$slice" "$lib")"
+	first_slice=$1
+	n=$#
+	while [ "$n" -gt 0 ]; do
+		slice=$1; shift
+		set -- "$@" "$(dylib "$slice" "$lib")"
+		n=$((n - 1))
 	done
-	lipo -create $inputs -output "$contents/$name"
+	lipo -create "$@" -output "$contents/$name"
 	install_name_tool -id "@rpath/$name.framework/$name" "$contents/$name"
 	for other in $LIBRARIES; do
-		linked=$(otool -D "$(dylib "$1" "$other")" | tail -1)
+		linked=$(otool -D "$(dylib "$first_slice" "$other")" | tail -1)
 		install_name_tool -change "$linked" "@rpath/EPLib$other.framework/EPLib$other" "$contents/$name"
 	done
 	dsymutil "$contents/$name" -o "$WORK/frameworks/$platform/$name.framework.dSYM" 2>/dev/null
@@ -173,7 +176,7 @@ make_framework() {
 
 	# FFmpeg's headers include each other as "libavutil/…"; in a framework that is "EPLibavutil/…".
 	excludes=""
-	for header in "$WORK/$1/prefix/include/lib$lib"/*.h; do
+	for header in "$WORK/$first_slice/prefix/include/lib$lib"/*.h; do
 		file=$(basename "$header")
 		if foreign_header "$file"; then
 			excludes="$excludes    exclude header \"$file\"
@@ -230,12 +233,12 @@ for lib in $LIBRARIES; do
 
 	out="$ROOT/Frameworks/EPLib$lib.xcframework"
 	rm -rf "$out"
-	args=""
+	set --
 	for platform in ios ios-sim tvos tvos-sim macos; do
 		dir="$WORK/frameworks/$platform"
-		args="$args -framework $dir/EPLib$lib.framework -debug-symbols $dir/EPLib$lib.framework.dSYM"
+		set -- "$@" -framework "$dir/EPLib$lib.framework" -debug-symbols "$dir/EPLib$lib.framework.dSYM"
 	done
-	xcodebuild -create-xcframework $args -output "$out" >/dev/null
+	xcodebuild -create-xcframework "$@" -output "$out" >/dev/null
 	echo "wrote $out"
 done
 echo "FFmpeg $FFMPEG with dav1d $DAV1D"

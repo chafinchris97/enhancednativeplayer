@@ -154,8 +154,8 @@ final class EnhancedPlaybackSession: Sendable {
         let server = HLSServer(session: core, logger: logger.category(.server))
         do {
             let port = try await server.start()
-            let master = URL(string: "http://127.0.0.1:\(port)/master.m3u8")!
-            logger.category(.server).info("Serving \(master.absoluteString)")
+            let master = URL(string: "http://127.0.0.1:\(port)/\(server.token)/master.m3u8")!
+            logger.category(.server).info("Serving http://127.0.0.1:\(port)/…/master.m3u8")
             return EnhancedPlaybackSession(masterPlaylistURL: master, core: core, server: server, logger: logger)
         } catch {
             await server.stop()
@@ -290,7 +290,10 @@ final class EnhancedPlaybackSession: Sendable {
 
     func assSegment(track: Int, segment: Int) async throws -> ASSSegment {
         let context = core.context
-        guard segment < context.subtitleGrid.count else { return ASSSegment(events: [], frameTicks: []) }
+        guard (0..<context.subtitleGrid.count).contains(segment),
+              context.media.subtitles.indices.contains(track) else {
+            return ASSSegment(events: [], frameTicks: [])
+        }
         let subtitle = context.media.subtitles[track]
         if case .ass(_, let events)? = subtitle.external {
             // Every event that shows in the segment, wherever it starts: the whole script is
@@ -431,11 +434,13 @@ final class EnhancedPlaybackSession: Sendable {
 
     /// The subtitle segment holding a position in the playlist timeline.
     func subtitleSegment(atTicks ticks: Int64) -> Int {
-        min(max(0, Int(ticks / SubtitleGrid.segmentTicks)), core.context.subtitleGrid.count - 1)
+        let maxIndex = max(0, core.context.subtitleGrid.count - 1)
+        return min(max(0, Int(ticks / SubtitleGrid.segmentTicks)), maxIndex)
     }
 
     func pgsFrames(track: Int, segment: Int) async throws -> [PGSFrame] {
-        guard segment < core.context.subtitleGrid.count else { return [] }
+        guard (0..<core.context.subtitleGrid.count).contains(segment),
+              core.context.media.subtitles.indices.contains(track) else { return [] }
         return try await core.pgsFrames.frames(track: core.context.media.subtitles[track], segment: segment)
     }
 

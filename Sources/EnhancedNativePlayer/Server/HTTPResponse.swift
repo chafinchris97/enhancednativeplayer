@@ -8,8 +8,11 @@ struct Response: Sendable {
 
         static let ok = Status(code: 200, reason: "OK")
         static let badRequest = Status(code: 400, reason: "Bad Request")
+        static let forbidden = Status(code: 403, reason: "Forbidden")
         static let notFound = Status(code: 404, reason: "Not Found")
         static let methodNotAllowed = Status(code: 405, reason: "Method Not Allowed")
+        static let requestTimeout = Status(code: 408, reason: "Request Timeout")
+        static let contentTooLarge = Status(code: 413, reason: "Content Too Large")
         static let requestHeaderFieldsTooLarge = Status(code: 431, reason: "Request Header Fields Too Large")
         static let internalServerError = Status(code: 500, reason: "Internal Server Error")
         static let notImplemented = Status(code: 501, reason: "Not Implemented")

@@ -24,6 +24,7 @@ final class HTTPListener: Sendable {
     private let handler: Handler
     private let onFailure: @Sendable (any Error) -> Void
     private let state = Mutex(State())
+    private static let maxConnections = 64
 
     /// `port` 0 picks an ephemeral one. `onFailure` is called when the listener closes on
     /// its own after it started.
@@ -129,7 +130,7 @@ final class HTTPListener: Sendable {
         let connection = HTTPConnection(nwConnection, serverName: serverName)
         let handler = handler
         let added = state.withLock { state -> Int? in
-            guard !state.closed else { return nil }
+            guard !state.closed, state.connections.count < Self.maxConnections else { return nil }
             state.nextConnection += 1
             let id = state.nextConnection
             let task = Task { [weak self] in
@@ -159,6 +160,9 @@ final class HTTPConnection: Sendable {
     /// The most read from the socket at once, and the size of each chunk of a file sent.
     private static let readSize = 256 << 10
     private static let fileChunkSize = 1 << 20
+    /// Timeouts for receiving an idle keep-alive request or completing a partial head.
+    private static let idleTimeoutSeconds: TimeInterval = 60
+    private static let headTimeoutSeconds: TimeInterval = 15
 
     init(_ connection: NWConnection, serverName: String) {
         self.connection = connection
@@ -242,11 +246,11 @@ final class HTTPConnection: Sendable {
             }
             if let (request, headLength) = try HTTPRequestParser.parse(buffer) {
                 buffer = Data(buffer.dropFirst(headLength))
-                // GET bodies carry nothing; read past one all the same.
+                // Non-GET bodies (e.g. POST → 405) are capped at maxBodyBytes; read past them.
                 var remaining = request.contentLength
                 while remaining > 0 {
                     if buffer.isEmpty {
-                        guard let more = try await receive() else { return nil }
+                        guard let more = try await receive(timeout: Self.headTimeoutSeconds) else { return nil }
                         buffer = more
                     }
                     let taken = min(remaining, buffer.count)
@@ -255,14 +259,36 @@ final class HTTPConnection: Sendable {
                 }
                 return request
             }
-            guard let more = try await receive() else { return nil }
+            let timeout = buffer.isEmpty ? Self.idleTimeoutSeconds : Self.headTimeoutSeconds
+            guard let more = try await receive(timeout: timeout) else { return nil }
             buffer.append(more)
         }
     }
 
-    private func receive() async throws -> Data? {
+    private func receive(timeout: TimeInterval) async throws -> Data? {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data?, any Error>) in
+            let settled = Mutex(false)
+            let timeoutTask = Task { [connection] in
+                try? await Task.sleep(for: .seconds(timeout))
+                guard !Task.isCancelled else { return }
+                let first = settled.withLock { done -> Bool in
+                    guard !done else { return false }
+                    done = true
+                    return true
+                }
+                if first {
+                    connection.cancel()
+                    continuation.resume(returning: nil)
+                }
+            }
             connection.receive(minimumIncompleteLength: 1, maximumLength: Self.readSize) { data, _, isComplete, error in
+                timeoutTask.cancel()
+                let first = settled.withLock { done -> Bool in
+                    guard !done else { return false }
+                    done = true
+                    return true
+                }
+                guard first else { return }
                 if let data, !data.isEmpty {
                     continuation.resume(returning: data)
                 } else if let error {

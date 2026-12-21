@@ -118,6 +118,11 @@ struct PGSParser {
         current?.paletteEntries[Int(bytes[0])] = entries
     }
 
+    /// Caps to prevent malformed PGS bitmaps from allocating gigabytes of memory.
+    static let maxObjectDimension = 4096
+    static let maxObjectPixels = 4096 * 2160
+    static let maxRLEBytes = 4 << 20
+
     /// A large object spans several segments. Only the first says the size, and only
     /// the last, flagged 0x40, completes it.
     private mutating func object(_ slice: ArraySlice<UInt8>) {
@@ -127,9 +132,28 @@ struct PGSParser {
         let flags = bytes[3]
         if flags & 0x80 != 0 {
             guard bytes.count >= 11 else { return }
-            fragments[id] = PGSObject(width: Self.u16(bytes, 7), height: Self.u16(bytes, 9), rle: Array(bytes[11...]))
-        } else {
-            fragments[id]?.rle += bytes[4...]
+            let width = Self.u16(bytes, 7)
+            let height = Self.u16(bytes, 9)
+            guard width > 0, height > 0,
+                  width <= Self.maxObjectDimension, height <= Self.maxObjectDimension,
+                  width * height <= Self.maxObjectPixels else {
+                fragments[id] = nil
+                return
+            }
+            let rle = Array(bytes[11...])
+            guard rle.count <= Self.maxRLEBytes else {
+                fragments[id] = nil
+                return
+            }
+            fragments[id] = PGSObject(width: width, height: height, rle: rle)
+        } else if var existing = fragments[id] {
+            let chunk = bytes[4...]
+            guard existing.rle.count + chunk.count <= Self.maxRLEBytes else {
+                fragments[id] = nil
+                return
+            }
+            existing.rle += chunk
+            fragments[id] = existing
         }
         if flags & 0x40 != 0, let object = fragments.removeValue(forKey: id), object.width > 0, object.height > 0 {
             current?.objects[id] = object
@@ -178,7 +202,9 @@ struct PGSBitmap: Sendable, Equatable {
 
     private var region: CGRect {
         let whole = CGRect(x: 0, y: 0, width: object.width, height: object.height)
-        return crop?.intersection(whole) ?? whole
+        guard let crop else { return whole }
+        let clipped = crop.intersection(whole)
+        return clipped.isNull ? .zero : clipped
     }
 
     var width: Int { Int(region.width) }
@@ -186,10 +212,16 @@ struct PGSBitmap: Sendable, Equatable {
 
     /// Premultiplied BGRA, top row first.
     func pixels() -> [UInt32] {
-        let colors = palette.map { Self.bgra($0, isHighDefinition: isHighDefinition) }
         let region = region
+        guard !region.isNull, !region.isEmpty,
+              region.minX.isFinite, region.minY.isFinite, region.width.isFinite, region.height.isFinite else {
+            return []
+        }
         let left = Int(region.minX), top = Int(region.minY), width = Int(region.width), height = Int(region.height)
-        guard width > 0, height > 0 else { return [] }
+        guard width > 0, height > 0,
+              width <= PGSParser.maxObjectDimension, height <= PGSParser.maxObjectDimension,
+              width * height <= PGSParser.maxObjectPixels else { return [] }
+        let colors = palette.map { Self.bgra($0, isHighDefinition: isHighDefinition) }
         var output = [UInt32](repeating: 0, count: width * height)
         let right = left + width, bottom = top + height
         let rle = object.rle

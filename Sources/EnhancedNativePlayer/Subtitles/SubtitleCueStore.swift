@@ -130,7 +130,8 @@ enum SubtitlePacketReader {
 
 extension Packet {
     var subtitlePayload: [UInt8] {
-        MatroskaCompression.inflated(Array(UnsafeBufferPointer(start: pointer.pointee.data, count: Int(pointer.pointee.size))))
+        guard let data = pointer.pointee.data, pointer.pointee.size > 0 else { return [] }
+        return MatroskaCompression.inflated(Array(UnsafeBufferPointer(start: data, count: Int(pointer.pointee.size))))
     }
 }
 
@@ -138,24 +139,55 @@ extension Packet {
 /// demuxer logs "Unsupported encoding type" and hands over the blocks still compressed.
 /// libavformat doesn't say which tracks those are, so the payload itself has to.
 enum MatroskaCompression {
-    private static let maxInflatedBytes = 64 << 20
+    static let maxInflatedBytes = 4 << 20
 
     /// The inflated bytes of a zlib stream, or `payload` as it is if it isn't one.
     static func inflated(_ payload: [UInt8]) -> [UInt8] {
         // CMF says deflate, and CMF and FLG together are a multiple of 31. No preset dictionary.
         guard payload.count > 2, payload[0] & 0x0F == 8, (Int(payload[0]) << 8 | Int(payload[1])) % 31 == 0, payload[1] & 0x20 == 0 else { return payload }
-        var capacity = max(payload.count * 8, 64 << 10)
-        while capacity <= maxInflatedBytes {
-            var output = [UInt8](repeating: 0, count: capacity)
-            // COMPRESSION_ZLIB is raw deflate, without the two-byte header.
-            let count = payload.withUnsafeBufferPointer { input in
-                compression_decode_buffer(&output, capacity, input.baseAddress! + 2, input.count - 2, nil, COMPRESSION_ZLIB)
-            }
-            if count == 0 { return payload }
-            if count < capacity { return Array(output[..<count]) }
-            capacity *= 2
+        let dummyDst = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        let dummySrc = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        defer {
+            dummyDst.deallocate()
+            dummySrc.deallocate()
         }
-        return payload
+        var stream = compression_stream(dst_ptr: dummyDst, dst_size: 0, src_ptr: dummySrc, src_size: 0, state: nil)
+        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+            return payload
+        }
+        defer { compression_stream_destroy(&stream) }
+
+        let chunkSize = 64 << 10
+        var chunk = [UInt8](repeating: 0, count: chunkSize)
+        var out: [UInt8] = []
+        out.reserveCapacity(min(maxInflatedBytes, max(payload.count * 4, 4096)))
+
+        let ok: Bool = payload.withUnsafeBufferPointer { input in
+            guard let base = input.baseAddress else { return false }
+            stream.src_ptr = base + 2
+            stream.src_size = input.count - 2
+            while true {
+                let status: compression_status = chunk.withUnsafeMutableBufferPointer { dst in
+                    stream.dst_ptr = dst.baseAddress!
+                    stream.dst_size = dst.count
+                    return compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                }
+                let produced = chunkSize - stream.dst_size
+                if produced > 0 {
+                    if out.count + produced > maxInflatedBytes { return false }
+                    out.append(contentsOf: chunk[..<produced])
+                }
+                switch status {
+                case COMPRESSION_STATUS_END:
+                    return !out.isEmpty
+                case COMPRESSION_STATUS_OK:
+                    if produced == 0 && stream.src_size == 0 { return false }
+                default:
+                    return false
+                }
+            }
+        }
+        return ok ? out : payload
     }
 }
 
@@ -290,8 +322,12 @@ final class PGSFrameStore: Sendable {
     /// A segment's display sets of every collected track, from a run that read all of it.
     func collect(segment: Int, sets: [Int: [PGSDisplaySet]]) {
         let size = sets.values.joined().reduce(0) { total, set in
-            total + set.objects.values.reduce(0) { $0 + $1.rle.count }
+            let rle = set.objects.values.reduce(0) { $0 + $1.rle.count }
+            let palettes = set.paletteEntries.values.reduce(0) { $0 + $1.count * 8 }
+            let comps = set.compositions.count * 64
+            return total + rle + palettes + comps + 64
         }
+        guard size <= Self.collectedBytes else { return }
         collected.withLock { state in
             if let old = state.sizes[segment] {
                 state.bytes -= old
@@ -304,7 +340,9 @@ final class PGSFrameStore: Sendable {
             while state.bytes > Self.collectedBytes, state.order.count > 1 {
                 let oldest = state.order.removeFirst()
                 state.bytes -= state.sizes.removeValue(forKey: oldest) ?? 0
-                for track in sets.keys { state.sets[Key(track: track, segment: oldest)] = nil }
+                for key in state.sets.keys where key.segment == oldest {
+                    state.sets[key] = nil
+                }
             }
         }
     }
@@ -409,13 +447,22 @@ struct PGSCollector {
 /// Holds complete 10 s cue lists for embedded Matroska text subtitle tracks collected by the
 /// video remux as it passes them, so WebVTT requests for those segments need no extra read.
 final class CollectedTextCues: Sendable {
+    static let maxBytes = 16 << 20
+
     private struct Key: Hashable {
         let track: Int
         let segment: Int
     }
 
+    private struct Storage {
+        var entries: [Key: [SubtitleCue]] = [:]
+        var sizes: [Int: Int] = [:]
+        var order: [Int] = []
+        var bytes = 0
+    }
+
     private let context: RemuxContext
-    private let segments = Mutex<[Key: [SubtitleCue]]>([:])
+    private let storage = Mutex(Storage())
 
     init(context: RemuxContext) {
         self.context = context
@@ -429,16 +476,32 @@ final class CollectedTextCues: Sendable {
 
     /// Stores the complete cue list for `segment` across every collected track.
     func collect(segment: Int, cues: [Int: [SubtitleCue]]) {
-        segments.withLock { store in
+        let size = cues.values.joined().reduce(0) { $0 + $1.text.utf8.count + ($1.settings?.utf8.count ?? 0) + 64 }
+        guard size <= Self.maxBytes else { return }
+        storage.withLock { store in
+            if let old = store.sizes[segment] {
+                store.bytes -= old
+                store.order.removeAll { $0 == segment }
+            }
             for (track, list) in cues {
-                store[Key(track: track, segment: segment)] = list.sorted { $0.startTicks < $1.startTicks }
+                store.entries[Key(track: track, segment: segment)] = list.sorted { $0.startTicks < $1.startTicks }
+            }
+            store.sizes[segment] = size
+            store.order.append(segment)
+            store.bytes += size
+            while store.bytes > Self.maxBytes, store.order.count > 1 {
+                let oldest = store.order.removeFirst()
+                store.bytes -= store.sizes.removeValue(forKey: oldest) ?? 0
+                for key in store.entries.keys where key.segment == oldest {
+                    store.entries[key] = nil
+                }
             }
         }
     }
 
     /// The cues collected for `segment`, or nil if the video remux hasn't passed all of it yet.
     func cues(track: Int, segment: Int) -> [SubtitleCue]? {
-        segments.withLock { $0[Key(track: track, segment: segment)] }
+        storage.withLock { $0.entries[Key(track: track, segment: segment)] }
     }
 }
 

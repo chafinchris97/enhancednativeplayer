@@ -1,5 +1,6 @@
 import Foundation
 import Logging
+import Security
 
 /// The local HTTP server AVPlayer talks to. Every playlist and segment is a route;
 /// playlists are rendered when requested, segments come from the pipelines.
@@ -25,10 +26,42 @@ final class HLSServer: Sendable {
     private let session: PlaybackSessionCore
     private let logger: Logger
     private let state = Mutex(State())
+    /// Per-session random path prefix so other local processes cannot guess routes.
+    let token: String
 
     init(session: PlaybackSessionCore, logger: Logger) {
         self.session = session
         self.logger = logger
+        self.token = Self.makeToken()
+    }
+
+    private static func makeToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
+            for i in bytes.indices { bytes[i] = UInt8.random(in: 0...255) }
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8), b = Array(rhs.utf8)
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in a.indices { diff |= a[i] ^ b[i] }
+        return diff == 0
+    }
+
+    private static func isValidLoopbackHost(_ host: String?, port: Int) -> Bool {
+        guard let host else { return true }
+        let lower = host.lowercased()
+        if port > 0 {
+            return lower == "127.0.0.1:\(port)" || lower == "127.0.0.1"
+        }
+        return lower == "127.0.0.1" || lower.hasPrefix("127.0.0.1:")
+    }
+
+    private static func sanitizedForLog(_ text: String) -> String {
+        String(text.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F })
     }
 
     /// Starts listening on an ephemeral loopback port and returns it.
@@ -88,24 +121,35 @@ final class HLSServer: Sendable {
 
         let session = session
         let logger = logger
+        let token = token
+        let stateBox = state
         let listener = try HTTPListener(
             port: port,
             serverName: "EnhancedNativePlayer",
             handler: { request in
-                // One path component, the file's name.
+                let boundPort = stateBox.withLock { $0.port }
+                guard Self.isValidLoopbackHost(request.header("Host"), port: boundPort) else {
+                    return Response(status: .forbidden)
+                }
+                // Two path components: /<session-token>/<file-name>.
                 let components = request.path.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
-                guard components.count == 1, let file = components.first.map(String.init), !file.isEmpty else {
+                guard components.count == 2,
+                      let providedToken = components.first.map(String.init),
+                      Self.constantTimeEqual(providedToken, token),
+                      let file = components.dropFirst().first.map(String.init),
+                      !file.isEmpty else {
                     return Response(status: .notFound)
                 }
                 let ticks = request.query["runtimeTicks"].flatMap { Int64($0) }
+                let safeFile = Self.sanitizedForLog(file)
                 // One line when a request arrives and one when it is answered, so a stall shows
                 // which file the player is waiting on. Debug: there are thousands in a film.
-                logger.debug("GET \(file)")
+                logger.debug("GET \(safeFile)")
                 let started = ContinuousClock.now
                 let response = await session.respond(to: file, runtimeTicks: ticks)
                 // A 404 can be meant (the withheld iframe.m3u8, a segment past the end).
                 let level: Logger.Level = response.status.code >= 500 ? .warning : response.status.code >= 400 ? .info : .debug
-                logger.log(level: level, "GET \(file) → \(response.status.code) in \((ContinuousClock.now - started).formatted(.units(allowed: [.milliseconds])))")
+                logger.log(level: level, "GET \(safeFile) → \(response.status.code) in \((ContinuousClock.now - started).formatted(.units(allowed: [.milliseconds])))")
                 return response
             },
             onFailure: { [weak self] error in

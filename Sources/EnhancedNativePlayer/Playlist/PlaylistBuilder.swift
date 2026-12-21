@@ -321,8 +321,17 @@ struct PlaylistBuilder: Sendable {
     /// consecutive segment starts in the container index, which covers every
     /// interleaved track, and skips segments under half a second as hlsenc does.
     func bandwidth() -> (peak: Int, average: Int) {
-        let duration = max(media.durationSeconds, plan.timeBase.seconds(media.videoEndTimestamp - plan.origin))
-        let average = duration > 0 ? Int(Double(media.fileSize) * 8 / duration) : Int(media.bitRate ?? 0)
+        func clampedBitsPerSecond(_ value: Double) -> Int {
+            guard value.isFinite, value > 0 else { return 0 }
+            let cap = Double(Int.max / 2)
+            return Int(min(value, cap))
+        }
+        let (span, overflow) = media.videoEndTimestamp.subtractingReportingOverflow(plan.origin)
+        let planDuration = (!overflow && plan.timeBase.isValid) ? plan.timeBase.seconds(span) : 0
+        let duration = max(media.durationSeconds, planDuration)
+        let average = duration > 0
+            ? clampedBitsPerSecond(Double(media.fileSize) * 8 / duration)
+            : max(0, min(Int(media.bitRate ?? 0), Int.max / 2))
         var positions: [Int64: Int64] = [:]
         for (ts, pos) in zip(media.keyframes.timestamps, media.keyframes.positions) where pos >= 0 {
             positions[ts] = pos
@@ -332,9 +341,9 @@ struct PlaylistBuilder: Sendable {
             guard let start = positions[segment.start] else { continue }
             let end = i + 1 < plan.count ? positions[plan.segments[i + 1].start] : media.fileSize
             guard let end, end > start else { continue }
-            peak = max(peak, Int(Double(end - start) * 8 / segment.duration))
+            peak = max(peak, clampedBitsPerSecond(Double(end - start) * 8 / segment.duration))
         }
-        if peak < average { peak = Int(Double(average) * 1.5) }
+        if peak < average { peak = clampedBitsPerSecond(Double(average) * 1.5) }
         return (max(peak, 1), max(average, 1))
     }
 

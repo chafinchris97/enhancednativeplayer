@@ -68,7 +68,9 @@ struct SegmentPlan: Sendable {
 
     /// `EXT-X-TARGETDURATION` the way hlsenc computes it: `lrint` of the longest segment.
     var targetDuration: Int {
-        Int(segments.map(\.duration).max()!.rounded(.toNearestOrEven))
+        let longest = segments.map(\.duration).max() ?? 1
+        guard longest.isFinite, longest > 0 else { return 1 }
+        return Int(min(longest.rounded(.toNearestOrEven), Double(Int.max / 2)))
     }
 
     /// The segment whose start is at or before `ticks`.
@@ -95,15 +97,41 @@ struct SegmentPlan: Sendable {
         return 0
     }
 
-    /// `ts` converted from `from` to `to`, rounded to nearest.
+    /// `ts` converted from `from` to `to`, rounded to nearest (saturating on overflow).
     static func rescale(_ ts: Int64, _ from: Rational, _ to: Rational) -> Int64 {
         let numerator = Int64(from.num) * Int64(to.den)
         let denominator = Int64(from.den) * Int64(to.num)
+        guard denominator != 0 else { return 0 }
         let product = ts.multipliedFullWidth(by: numerator)
-        let (quotient, remainder) = denominator.dividingFullWidth(product)
-        if remainder.magnitude * 2 >= denominator.magnitude {
-            return quotient + ((ts < 0) != (denominator < 0) ? -1 : 1)
+        let negative = (product.high < 0) != (denominator < 0)
+        let absDen = denominator.magnitude
+        let absHigh: UInt64
+        let absLow: UInt64
+        if product.high < 0 {
+            let (lowNeg, borrow) = UInt64(0).subtractingReportingOverflow(product.low)
+            absLow = lowNeg
+            absHigh = UInt64(bitPattern: ~product.high) &+ (borrow ? 0 : 1)
+        } else {
+            absLow = product.low
+            absHigh = UInt64(product.high)
         }
-        return quotient
+        guard absHigh < absDen else {
+            return negative ? Int64.min : Int64.max
+        }
+        var (uQuotient, uRemainder) = absDen.dividingFullWidth((high: absHigh, low: absLow))
+        // Round half away from zero: check `2 * uRemainder >= absDen` without overflowing UInt64.
+        if uRemainder >= absDen - uRemainder {
+            let (inc, ov) = uQuotient.addingReportingOverflow(1)
+            if ov { return negative ? Int64.min : Int64.max }
+            uQuotient = inc
+        }
+        if negative {
+            let minMag = UInt64(Int64.max) + 1
+            if uQuotient >= minMag { return Int64.min }
+            return -Int64(uQuotient)
+        } else {
+            if uQuotient >= UInt64(Int64.max) { return Int64.max }
+            return Int64(uQuotient)
+        }
     }
 }

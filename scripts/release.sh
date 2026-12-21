@@ -19,6 +19,10 @@ REPO=chafinchris97/enhancednativeplayer
 FRAMEWORKS="EPLibavutil EPLibswresample EPLibavcodec EPLibavformat EPLibass"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 VERSION=${1:?usage: scripts/release.sh <version>}
+if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$'; then
+	echo "invalid version '$VERSION': expected semantic version (e.g. 0.3.1 or 0.3.1-beta.1)" >&2
+	exit 1
+fi
 OUT="$ROOT/.build/release/$VERSION"
 
 # The pinned version of a source in a build script, e.g. pinned build-libass.sh FRIBIDI.
@@ -64,8 +68,8 @@ block="$OUT/block.swift"
 	echo "]"
 	echo "// BINARIES_RELEASE_END"
 } >"$block"
-awk -v block="$block" '
-	$0 == "// BINARIES_RELEASE_BEGIN" { while ((getline line < block) > 0) print line; skip = 1; next }
+BLOCK_FILE="$block" awk '
+	$0 == "// BINARIES_RELEASE_BEGIN" { while ((getline line < ENVIRON["BLOCK_FILE"]) > 0) print line; close(ENVIRON["BLOCK_FILE"]); skip = 1; next }
 	$0 == "// BINARIES_RELEASE_END" { skip = 0; next }
 	!skip { print }
 ' "$ROOT/Package.swift" >"$OUT/Package.swift"

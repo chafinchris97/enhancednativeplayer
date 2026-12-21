@@ -210,7 +210,12 @@ final class RemoteFile: @unchecked Sendable {
         fetches = [prefetch]
     }
 
-    var blockCount: Int { Int((length + Int64(blockSize) - 1) / Int64(blockSize)) }
+    var blockCount: Int {
+        guard length > 0, blockSize > 0 else { return 0 }
+        let bs = Int64(blockSize)
+        let quotient = length / bs
+        return Int(length % bs > 0 ? quotient + 1 : quotient)
+    }
 
     /// Opens a connection at the start of the file, which also yields its length.
     /// Retries transient connection errors briefly so re-opening right after a prior session
@@ -1198,10 +1203,18 @@ final class RemoteCursor {
         if mode == FF.seekSize { return file.length }
         let target: Int64
         switch mode {
-        case SEEK_SET: target = offset
-        case SEEK_CUR: target = position + offset
-        case SEEK_END: target = file.length + offset
-        default: return -1
+        case SEEK_SET:
+            target = offset
+        case SEEK_CUR:
+            let (sum, overflow) = position.addingReportingOverflow(offset)
+            guard !overflow else { return -1 }
+            target = sum
+        case SEEK_END:
+            let (sum, overflow) = file.length.addingReportingOverflow(offset)
+            guard !overflow else { return -1 }
+            target = sum
+        default:
+            return -1
         }
         guard target >= 0 else { return -1 }
         position = target
@@ -1401,7 +1414,17 @@ final class SmallRangeFetcher: @unchecked Sendable {
             connection.read { result in
                 switch result {
                 case .success(let chunk?):
-                    bufferBox.withLock { $0.append(chunk) }
+                    let exceeded: Bool = bufferBox.withLock { buf in
+                        if buf.count + chunk.count > expected { return true }
+                        buf.append(chunk)
+                        return false
+                    }
+                    if exceeded {
+                        resultBox.withLock { $0 = .failure(RangeConnection.Failure.malformed("range body exceeded requested length")) }
+                        connection.cancel()
+                        semaphore.signal()
+                        return
+                    }
                     readLoop()
                 case .success(nil):
                     let data = bufferBox.withLock { $0 }

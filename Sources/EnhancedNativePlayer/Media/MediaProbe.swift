@@ -28,9 +28,12 @@ enum MediaProbe {
         var positions: [Int64] = []
         var sizes: [Int32] = []
         let count = avformat_index_get_entries_count(videoStream)
-        timestamps.reserveCapacity(Int(count))
-        positions.reserveCapacity(Int(count))
-        sizes.reserveCapacity(Int(count))
+        if count > 0 {
+            let cap = min(Int(count), 100_000)
+            timestamps.reserveCapacity(cap)
+            positions.reserveCapacity(cap)
+            sizes.reserveCapacity(cap)
+        }
         for i in 0..<count {
             guard let entry = avformat_index_get_entry(videoStream, i) else { continue }
             let flags = Int32(entry.pointee.flags)
@@ -60,16 +63,25 @@ enum MediaProbe {
             video.hdr10Plus = HDR10Plus.isPresent(in: firstSample, hvcC: video.extradata)
         }
         let tb = video.timeBase
+        guard tb.isValid else {
+            throw EnhancedPlayerError.ffmpeg(operation: "probe", code: -EINVAL, message: "video stream has invalid time base \(tb)")
+        }
         var end: Int64
         if videoStream.pointee.duration != FF.noPTS, videoStream.pointee.duration > 0 {
             let start = videoStream.pointee.start_time == FF.noPTS ? 0 : videoStream.pointee.start_time
-            end = start + videoStream.pointee.duration
+            let (sum, overflow) = start.addingReportingOverflow(videoStream.pointee.duration)
+            end = overflow ? Int64.max : sum
         } else {
             let start = ctx.pointee.start_time == FF.noPTS ? 0 : ctx.pointee.start_time
-            end = Rational.microseconds.rescale(start + max(ctx.pointee.duration, 0), to: tb)
+            let (sum, overflow) = start.addingReportingOverflow(max(ctx.pointee.duration, 0))
+            end = Rational.microseconds.rescale(overflow ? Int64.max : sum, to: tb)
         }
-        if usesDTS { end -= presentationOffset }
-        end = max(end, timestamps.last! + video.frameDuration)
+        if usesDTS {
+            let (shifted, overflow) = end.subtractingReportingOverflow(presentationOffset)
+            if !overflow { end = shifted }
+        }
+        let (lastPlusFrame, lastOverflow) = timestamps.last!.addingReportingOverflow(video.frameDuration)
+        end = max(end, lastOverflow ? Int64.max : lastPlusFrame)
 
         return MediaInfo(
             formatName: formatName,
@@ -104,8 +116,14 @@ enum MediaProbe {
             if let entry = av_dict_get(chapter.pointee.metadata, "title", nil, 0), let value = entry.pointee.value {
                 title = String(cString: value)
             }
+            guard chapter.pointee.start != FF.noPTS else { continue }
             let start = timeBase.doubleValue * Double(chapter.pointee.start)
-            let end = chapter.pointee.end > chapter.pointee.start ? timeBase.doubleValue * Double(chapter.pointee.end) : nil
+            guard start.isFinite, abs(start) < 1e12 else { continue }
+            var end: Double?
+            if chapter.pointee.end != FF.noPTS, chapter.pointee.end > chapter.pointee.start {
+                let candidate = timeBase.doubleValue * Double(chapter.pointee.end)
+                if candidate.isFinite, abs(candidate) < 1e12 { end = candidate }
+            }
             chapters.append(Chapter(title: title.isEmpty ? "Chapter \(i + 1)" : title, start: .seconds(start), end: end.map { .seconds($0) }))
         }
         return chapters.sorted { $0.start < $1.start }

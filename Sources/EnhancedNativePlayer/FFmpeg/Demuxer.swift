@@ -48,7 +48,8 @@ final class SmallRangeCursor: DemuxerIO {
             let sequential = bufferEnd >= 0 && position == bufferEnd
             window = sequential ? min(window * 2, maxWindow) : initialWindow
             let fetchSize = max(window, capacity)
-            let end = min(length, position + Int64(fetchSize))
+            let remaining = max(0, length - position)
+            let end = position + min(remaining, Int64(fetchSize))
             do {
                 buffer = try fetcher.read(offset: position, end: end, token: currentToken)
                 bufferStart = position
@@ -75,10 +76,18 @@ final class SmallRangeCursor: DemuxerIO {
         if mode == FF.seekSize { return fetcher.fileLength }
         let target: Int64
         switch mode {
-        case SEEK_SET: target = offset
-        case SEEK_CUR: target = position + offset
-        case SEEK_END: target = fetcher.fileLength + offset
-        default: return -1
+        case SEEK_SET:
+            target = offset
+        case SEEK_CUR:
+            let (sum, overflow) = position.addingReportingOverflow(offset)
+            guard !overflow else { return -1 }
+            target = sum
+        case SEEK_END:
+            let (sum, overflow) = fetcher.fileLength.addingReportingOverflow(offset)
+            guard !overflow else { return -1 }
+            target = sum
+        default:
+            return -1
         }
         guard target >= 0 else { return -1 }
         position = target
@@ -92,7 +101,7 @@ private final class CursorBox {
 }
 
 private func remoteRead(_ opaque: UnsafeMutableRawPointer?, _ buffer: UnsafeMutablePointer<UInt8>?, _ size: Int32) -> Int32 {
-    guard let opaque, let buffer else { return FF.errorEOF }
+    guard let opaque, let buffer, size > 0 else { return FF.errorEOF }
     return Unmanaged<CursorBox>.fromOpaque(opaque).takeUnretainedValue().io.read(into: buffer, capacity: Int(size))
 }
 

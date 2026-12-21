@@ -27,16 +27,20 @@ struct HTTPRequest: Sendable, Equatable {
 enum HTTPRequestParser {
     /// The longest request head accepted.
     static let maxHeadBytes = 64 << 10
+    /// The largest request body accepted (GET takes none; non-GET returns 405).
+    static let maxBodyBytes = 64 << 10
 
     enum Failure: Error, Equatable {
         case malformed
         case headTooLarge
+        case bodyTooLarge
         case unsupportedTransferEncoding
 
         var status: Response.Status {
             switch self {
             case .malformed: .badRequest
             case .headTooLarge: .requestHeaderFieldsTooLarge
+            case .bodyTooLarge: .contentTooLarge
             case .unsupportedTransferEncoding: .notImplemented
             }
         }
@@ -74,11 +78,20 @@ enum HTTPRequestParser {
         func header(_ name: String) -> String? {
             headers.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }?.value
         }
+        func allHeaders(_ name: String) -> [String] {
+            headers.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }.map(\.value)
+        }
 
-        if let encoding = header("Transfer-Encoding"), encoding.lowercased() != "identity" { throw .unsupportedTransferEncoding }
+        let transferEncodings = allHeaders("Transfer-Encoding")
+        if transferEncodings.count > 1 { throw .malformed }
+        if let encoding = transferEncodings.first, encoding.lowercased() != "identity" { throw .unsupportedTransferEncoding }
+        let contentLengths = allHeaders("Content-Length")
+        if contentLengths.count > 1 { throw .malformed }
         var contentLength = 0
-        if let value = header("Content-Length") {
+        if let value = contentLengths.first {
             guard let length = Int(value), length >= 0 else { throw .malformed }
+            if length > maxBodyBytes { throw .bodyTooLarge }
+            if method == "GET", length > 0 { throw .malformed }
             contentLength = length
         }
 

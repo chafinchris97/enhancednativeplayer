@@ -35,22 +35,30 @@ public struct Trickplay: Hashable, Sendable {
         self.sheets = sheets
     }
 
-    var thumbnailsPerSheet: Int { tileWidth * tileHeight }
+    var thumbnailsPerSheet: Int {
+        let (product, overflow) = tileWidth.multipliedReportingOverflow(by: tileHeight)
+        return overflow ? 0 : product
+    }
 
     /// Why the description can't be used, nil when it can.
     var problem: String? {
-        if width <= 0 || height <= 0 { return "thumbnail size \(width)x\(height)" }
-        if tileWidth <= 0 || tileHeight <= 0 { return "sheet layout \(tileWidth)x\(tileHeight)" }
+        if width <= 0 || height <= 0 || width > 4096 || height > 4096 { return "thumbnail size \(width)x\(height)" }
+        if tileWidth <= 0 || tileHeight <= 0 || tileWidth > 256 || tileHeight > 256 { return "sheet layout \(tileWidth)x\(tileHeight)" }
         if interval <= 0 { return "interval \(interval) ms" }
         if sheets.isEmpty { return "no sheets" }
+        let (capacity, overflow) = sheets.count.multipliedReportingOverflow(by: thumbnailsPerSheet)
+        if overflow || capacity <= 0 { return "sheet capacity overflow" }
         return nil
     }
 
     /// The thumbnails there are for a file this long: one per `interval` to its end, as far as
     /// the sheets hold. The last sheet is the only one partly filled.
     func thumbnailCount(fileSeconds: Double) -> Int {
-        let capacity = sheets.count * thumbnailsPerSheet
-        let throughEnd = Int((fileSeconds * 1000 / Double(interval)).rounded(.up))
+        let (capacity, overflow) = sheets.count.multipliedReportingOverflow(by: thumbnailsPerSheet)
+        guard !overflow, capacity > 0 else { return 1 }
+        let raw = (max(0, fileSeconds) * 1000 / Double(interval)).rounded(.up)
+        guard raw.isFinite else { return capacity }
+        let throughEnd = raw >= Double(capacity) ? capacity : Int(raw)
         return min(capacity, max(1, throughEnd))
     }
 }
@@ -62,14 +70,24 @@ struct TrickplayIndex: Sendable {
 
     /// Thumbnails in a sheet.
     func count(ofSheet sheet: Int) -> Int {
-        max(0, min(trickplay.thumbnailsPerSheet, count - sheet * trickplay.thumbnailsPerSheet))
+        let (offset, overflow) = sheet.multipliedReportingOverflow(by: trickplay.thumbnailsPerSheet)
+        guard !overflow else { return 0 }
+        return max(0, min(trickplay.thumbnailsPerSheet, count - offset))
     }
 
     /// The sheet and the place in it of the thumbnail showing at a time in the file's timeline.
     /// Times before the first or past the last thumbnail get that thumbnail.
     func thumbnail(atFileSeconds seconds: Double) -> (sheet: Int, tile: Int) {
-        let index = Int((seconds * 1000 / Double(trickplay.interval)).rounded(.down))
-        let clamped = min(max(0, index), count - 1)
-        return (clamped / trickplay.thumbnailsPerSheet, clamped % trickplay.thumbnailsPerSheet)
+        let raw = (seconds * 1000 / Double(trickplay.interval)).rounded(.down)
+        let clamped: Int
+        if !raw.isFinite || raw <= 0 {
+            clamped = 0
+        } else if raw >= Double(count - 1) {
+            clamped = max(0, count - 1)
+        } else {
+            clamped = Int(raw)
+        }
+        let perSheet = max(1, trickplay.thumbnailsPerSheet)
+        return (clamped / perSheet, clamped % perSheet)
     }
 }

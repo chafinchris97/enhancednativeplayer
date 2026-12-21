@@ -209,7 +209,7 @@ final class RangeConnection: @unchecked Sendable {
             return send(on: socket, host: host, port: port, secure: secure)
         }
         reused = false
-        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else { return fail(Failure.unsupportedURL) }
+        guard (1...65535).contains(port), let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else { return fail(Failure.unsupportedURL) }
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         let parameters = secure ? NWParameters(tls: NWProtocolTLS.Options(), tcp: tcp) : NWParameters(tls: nil, tcp: tcp)
@@ -331,19 +331,27 @@ final class RangeConnection: @unchecked Sendable {
         }
         // Content-Range: bytes <first>-<last>/<total>
         guard let range = fields["content-range"], range.lowercased().hasPrefix("bytes "),
-              let slash = range.lastIndex(of: "/"), let total = Int64(range[range.index(after: slash)...]),
+              let slash = range.lastIndex(of: "/"),
               let dash = range.firstIndex(of: "-"),
+              dash < slash,
+              let total = Int64(range[range.index(after: slash)...]),
+              total > 0,
               let first = Int64(range[range.index(range.startIndex, offsetBy: 6)..<dash].trimmingCharacters(in: .whitespaces)),
               let last = Int64(range[range.index(after: dash)..<slash]) else {
             return fail(Failure.malformed("Content-Range \(fields["content-range"] ?? "missing")"))
         }
-        guard first == offset, last >= first else {
+        guard first == offset, last >= first, last < total else {
             return fail(Failure.malformed("Content-Range \(range) for a request from byte \(offset)"))
+        }
+        let (diff, diffOverflow) = last.subtractingReportingOverflow(first)
+        let (span, spanOverflow) = diff.addingReportingOverflow(1)
+        guard !diffOverflow, !spanOverflow, span > 0 else {
+            return fail(Failure.malformed("Content-Range overflow"))
         }
         if fields["transfer-encoding"]?.lowercased().contains("chunked") == true {
             chunks = ChunkDecoder()
         } else {
-            remaining = last - first + 1
+            remaining = span
         }
         timer?.cancel()
         timer = nil

@@ -137,6 +137,9 @@ enum PlaceholderVideo {
         return try writer.flush()
     }
 
+    /// Cap per-segment placeholder frames so a forged container duration cannot exhaust CPU/RAM.
+    private static let maxSegmentFrames = 100_000
+
     /// Presentation times of the frames in `segment`, in the video time base: its start, then
     /// one per frame of the source's rate up to the next segment's start. They only depend on
     /// the plan, so a run that starts at any segment writes the same bytes for it.
@@ -144,12 +147,16 @@ enum PlaceholderVideo {
         let plan = context.plan
         let start = context.presentationStart(of: segment)
         let end = segment + 1 < plan.count ? context.presentationStart(of: segment + 1) : plan.segments[segment].end + (start - plan.segments[segment].start)
-        let step = frameStep(context.media.video)
+        guard let step = frameStep(context.media.video), step > 0, step.isFinite else {
+            return [start]
+        }
         var times: [Int64] = []
         var n = 0.0
-        while true {
-            let time = start + Int64((n * step).rounded())
-            guard time < end else { break }
+        while times.count < maxSegmentFrames {
+            let offset = (n * step).rounded()
+            guard offset.isFinite, offset >= 0, offset < Double(Int64.max) else { break }
+            let (time, overflow) = start.addingReportingOverflow(Int64(offset))
+            guard !overflow, time < end else { break }
             if times.last.map({ time > $0 }) ?? true { times.append(time) }
             n += 1
         }
@@ -157,9 +164,13 @@ enum PlaceholderVideo {
     }
 
     /// One frame of the source's rate in its time base; 24 fps when the rate is unknown.
-    private static func frameStep(_ video: VideoTrack) -> Double {
+    private static func frameStep(_ video: VideoTrack) -> Double? {
+        guard video.timeBase.isValid else { return nil }
+        let tb = video.timeBase.doubleValue
+        guard tb > 0, tb.isFinite else { return nil }
         let rate = video.frameRate.flatMap { $0 > 1 && $0 < 1000 ? $0 : nil } ?? 24
-        return 1 / rate / video.timeBase.doubleValue
+        let step = 1 / rate / tb
+        return step >= 1e-6 && step.isFinite ? step : nil
     }
 }
 

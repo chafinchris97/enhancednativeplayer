@@ -125,31 +125,40 @@ final class SegmentPipeline: @unchecked Sendable {
     /// restarting the remux as needed. The caller sends it and then calls `didFinishSending`.
     func segment(_ index: Int, track requestedTrack: Int = 0) async throws -> SegmentFile {
         guard index >= 0, index < segmentCount else { throw EnhancedPlayerError.segmentOutOfRange(index) }
+        try Task.checkCancellation()
         let waiterID = nextWaiterID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<SegmentFile, Error>) in
+                var immediate: Result<SegmentFile, Error>?
+                var dropped: [Waiter] = []
+                var seeked = false
                 condition.lock()
-                defer { condition.unlock() }
-                if stopped {
-                    continuation.resume(throwing: EnhancedPlayerError.cancelled)
-                    return
-                }
-                if run != nil, requestedTrack != track {
+                if Task.isCancelled {
+                    immediate = .failure(CancellationError())
+                } else if stopped {
+                    immediate = .failure(EnhancedPlayerError.cancelled)
+                } else if run != nil, requestedTrack != track {
                     logger.notice("\(name): track \(track) → \(requestedTrack), restarting at \(index)")
-                    restart(at: index, track: requestedTrack)
+                    dropped = restart(at: index, track: requestedTrack)
+                    waiters[index, default: []].append(Waiter(id: waiterID, track: requestedTrack, continuation: continuation))
                 } else if let entry = entries[index] {
                     advance(to: index)
                     entry.responses += 1
-                    continuation.resume(returning: entry.file)
-                    return
+                    immediate = .success(entry.file)
                 } else if needsRestart(for: index) {
                     logger.notice("\(name): segment \(index) is outside the window (producing \(producing)), restarting")
-                    restart(at: index, track: requestedTrack)
-                    onSeek?(index)
+                    dropped = restart(at: index, track: requestedTrack)
+                    seeked = true
+                    waiters[index, default: []].append(Waiter(id: waiterID, track: requestedTrack, continuation: continuation))
                 } else {
                     advance(to: index)
+                    waiters[index, default: []].append(Waiter(id: waiterID, track: requestedTrack, continuation: continuation))
                 }
-                waiters[index, default: []].append(Waiter(id: waiterID, track: requestedTrack, continuation: continuation))
+                condition.unlock()
+                // Resume continuations and fire callbacks strictly outside the lock.
+                for waiter in dropped { waiter.continuation.resume(throwing: EnhancedPlayerError.cancelled) }
+                if seeked { onSeek?(index) }
+                if let immediate { continuation.resume(with: immediate) }
             }
         } onCancel: {
             cancelWaiter(waiterID, segment: index)
@@ -161,10 +170,15 @@ final class SegmentPipeline: @unchecked Sendable {
     func prepare(at index: Int, track: Int = 0) {
         guard index >= 0, index < segmentCount else { return }
         condition.lock()
-        defer { condition.unlock() }
-        guard !stopped, run == nil else { return }
-        logger.info("\(name): producing segment \(index) ahead of the player")
-        restart(at: index, track: track)
+        let dropped: [Waiter]
+        if !stopped, run == nil {
+            logger.info("\(name): producing segment \(index) ahead of the player")
+            dropped = restart(at: index, track: track)
+        } else {
+            dropped = []
+        }
+        condition.unlock()
+        for waiter in dropped { waiter.continuation.resume(throwing: EnhancedPlayerError.cancelled) }
     }
 
     /// A segment response ended. Once the player has the bytes the file is deleted;
@@ -296,11 +310,11 @@ final class SegmentPipeline: @unchecked Sendable {
         entries.removeAll()
     }
 
-    private func restart(at index: Int, track newTrack: Int) {
+    private func restart(at index: Int, track newTrack: Int) -> [Waiter] {
         run?.token.cancel()
         discardEntries()
 
-        // Requests that the new run will not answer are failed now.
+        // Requests that the new run will not answer are returned to be failed outside the lock.
         var keep: [Int: [Waiter]] = [:]
         var dropped: [Waiter] = []
         for (segment, list) in waiters {
@@ -313,7 +327,6 @@ final class SegmentPipeline: @unchecked Sendable {
             }
         }
         waiters = keep
-        dropped.forEach { $0.continuation.resume(throwing: EnhancedPlayerError.cancelled) }
 
         nextID += 1
         let runDirectory = directory.appendingPathComponent("run-\(nextID)", isDirectory: true)
@@ -336,6 +349,7 @@ final class SegmentPipeline: @unchecked Sendable {
         thread.stackSize = 8 << 20
         thread.qualityOfService = .userInitiated
         thread.start()
+        return dropped
     }
 
     private var waiterCounter: UInt64 = 0
