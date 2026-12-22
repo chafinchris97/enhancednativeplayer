@@ -1,3 +1,4 @@
+#if os(macOS)
 @preconcurrency import AVFoundation
 import EPLibavcodec
 import EPLibavutil
@@ -412,3 +413,4 @@ struct VideoStartGateTests {
         #expect(took >= VideoStartGate.stall && took < VideoStartGate.stall + .seconds(1))
     }
 }
+#endif

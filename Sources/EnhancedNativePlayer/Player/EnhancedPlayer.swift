@@ -8,7 +8,8 @@ import UIKit
 
 /// Plays a remote MKV or MP4 through AVPlayer, remuxed to HLS on the fly. Show it with
 /// `EnhancedPlayerView`, the way `AVPlayer` is shown with `VideoPlayer`, or with
-/// `EnhancedVideoView` and controls of your own.
+/// `EnhancedVideoView` and controls of your own. In UIKit, those are
+/// `EnhancedPlayerViewController` and `EnhancedVideoViewController`.
 ///
 /// ```swift
 /// struct MovieView: View {
@@ -319,8 +320,9 @@ public final class EnhancedPlayer {
     /// are what playback starts with. Async code, such as `.task`, always calls this form.
     ///
     /// The file opens once the view is showing, so this waits for that too. Throws the error
-    /// opening failed with, or `CancellationError` when other media is loaded first or the
-    /// calling task is cancelled. Cancelling only stops the wait; the media stays loaded.
+    /// opening failed with, or `CancellationError` when other media is loaded first, the
+    /// calling task is cancelled or the UIKit controller showing the player is removed.
+    /// Cancelling only stops the wait; the media stays loaded.
     public func load(_ media: EnhancedMedia, startTime: Duration? = nil) async throws {
         replaceMedia(with: media, startTime: startTime)
         let generation = loadGeneration
@@ -716,9 +718,12 @@ public final class EnhancedPlayer {
         resetDisplay()
     }
 
-    /// The view went away: end the session.
-    func detach(_ host: any PlayerHost) {
+    /// The view went away: end the session. `cancellingLoads` also ends awaited loads still
+    /// waiting for the file, as SwiftUI's `.task` does by itself. In UIKit such a task usually
+    /// holds the controller, and would keep it forever.
+    func detach(_ host: any PlayerHost, cancellingLoads: Bool = false) {
         guard self.host === host else { return }
+        if cancellingLoads { failWaiters(CancellationError()) { _ in true } }
         teardown()
         host.setPlayer(nil)
         self.host = nil

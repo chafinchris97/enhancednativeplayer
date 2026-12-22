@@ -19,4 +19,22 @@ protocol PlayerHost: UIViewController {
     /// Which subtitle languages the system's menu lists; nil lists all.
     func setMenuSubtitleLanguages(_ languages: [String]?)
 }
+
+extension UIViewController {
+    /// Adds `child` below everything else in the view, always the view's size.
+    func embed(_ child: UIViewController) {
+        addChild(child)
+        child.view.frame = view.bounds
+        child.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.insertSubview(child.view, at: 0)
+        child.didMove(toParent: self)
+    }
+
+    /// While disappearing: whether this controller, or one it is in or presented from, is
+    /// being dismissed, popped or removed, rather than covered.
+    var isLeavingHierarchy: Bool {
+        sequence(first: self) { $0.parent ?? $0.presentingViewController }
+            .contains { $0.isBeingDismissed || $0.isMovingFromParent }
+    }
+}
 #endif

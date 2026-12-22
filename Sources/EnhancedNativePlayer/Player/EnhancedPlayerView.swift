@@ -4,7 +4,8 @@ import SwiftUI
 import UIKit
 
 /// Shows an `EnhancedPlayer` with the system player controls, the way `VideoPlayer` shows an `AVPlayer`.
-/// `EnhancedVideoView` shows it without any, for an app that draws its own.
+/// `EnhancedVideoView` shows it without any, for an app that draws its own. In UIKit, use
+/// `EnhancedPlayerViewController`.
 ///
 /// ```swift
 /// EnhancedPlayerView(player)
@@ -366,12 +367,17 @@ final class PlayerHostViewController: UIViewController, PlayerHost {
         guard player !== self.player else { return }
         self.player.detach(self)
         self.player = player
-        if view.window != nil { player.attach(self) }
+        if viewIfLoaded?.window != nil { player.attach(self) }
     }
 
     /// SwiftUI removed the view.
     func dismantle() {
         player.detach(self)
+    }
+
+    /// The UIKit controller around this one was removed.
+    func leave() {
+        player.detach(self, cancellingLoads: true)
     }
 }
 

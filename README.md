@@ -36,11 +36,11 @@ The API has three parts, like `AVPlayer`, its media and `VideoPlayer`:
 
 - **`EnhancedMedia`** is what to play: the URL and its headers, what the info panel and Now Playing show (`title`, `subtitle`, `description`, `artwork`, `genre`, `contentRating`, `releaseDate`), `chapters` to replace the file's own (`[]` for none; they show in the tvOS transport bar, iOS has no chapter UI; one without an image gets a picture from the video), external `subtitles` and `trickplay` thumbnails. Everything but the URL is optional, and all of it is fixed for one load.
 - **`EnhancedPlayer`** plays it. `EnhancedPlayer(configuration:)` takes the engine tuning. `load(_:startTime:)` takes an `EnhancedMedia` or a bare URL; from synchronous code it returns at once, and in async code it returns once the file is open, with the duration, chapters and track lists known and playback not yet started. Then `play()`, `pause()`, `togglePlayPause()`, `seek(to:precision:)`, `skip(by:)` and `stop()`. Observable: `status`, `isPaused`, `error`, `currentMedia`, `currentTime`, `bufferedTime`, `duration`, `chapters`, `audioTracks` and `subtitleTracks` (`MediaTrack` values: `index`, `name`, `language`, `isForced`, `isExternal`), and the settable `selectedAudioTrack` and `selectedSubtitleTrack` (nil turns subtitles off; a forced track for the audio's language still shows; the menu doesn't list forced tracks, but they can be set here). `avPlayer` is there for observing.
-- **`EnhancedPlayerView(player)`** shows a player with the system controls. **`EnhancedVideoView(player)`** shows only the picture and subtitles, without `AVPlayerViewController`, for [controls of your own](#custom-controls).
+- **`EnhancedPlayerView(player)`** shows a player with the system controls. **`EnhancedVideoView(player)`** shows only the picture and subtitles, without `AVPlayerViewController`, for [controls of your own](#custom-controls). In UIKit these are **`EnhancedPlayerViewController(player:)`** and **`EnhancedVideoViewController(player:)`**; see [UIKit](#uikit).
 
 Playback starts on the file's default tracks. Tracks selected after an awaited load returns, before `play()`, are what playback starts with; selected later, they switch at once. A seek before the file is open sets where playback starts.
 
-Showing the view opens the loaded media: probe, server, display matching, then playback once `play()` has been called. Removing the view ends the session wherever it was shown (a full-screen cover, a sheet, a navigation push): the display mode resets, the server stops and the cache is deleted. The player keeps the media, its position and its tracks, so showing it again resumes. Loading other media ends the current session and, while the view is showing, opens the new one. Keep the player in `@State`: a player created anew each time the parent's body runs would start a new session each time. In UIKit, host the view in a `UIHostingController`.
+Showing the view opens the loaded media: probe, server, display matching, then playback once `play()` has been called. Removing the view ends the session wherever it was shown (a full-screen cover, a sheet, a navigation push): the display mode resets, the server stops and the cache is deleted. The player keeps the media, its position and its tracks, so showing it again resumes. Loading other media ends the current session and, while the view is showing, opens the new one. Keep the player in `@State`: a player created anew each time the parent's body runs would start a new session each time.
 
 ### Custom controls
 
@@ -94,6 +94,69 @@ struct Controls: View {
 `seek(to:)` is exact. Pass `precision: .fast` from a scrubber: it lands where the system controls would, which for AV1 the engine decodes is a nearby keyframe, so the picture shows at once.
 
 Without AVKit the player fills in Now Playing from the `EnhancedMedia` and answers its play, pause, skip and position commands itself; `EnhancedVideoView(player, publishesNowPlaying: false)` leaves both to the app. On tvOS the Siri Remote is the controls' job, through SwiftUI's `focusable()`, `onPlayPauseCommand`, `onMoveCommand` and `onExitCommand`. Picture in Picture and AVKit's info panel come only with `EnhancedPlayerView`.
+
+### UIKit
+
+Everything above works the same from UIKit: the player, media and tracks are the same types, and each view has a view controller.
+
+| SwiftUI | UIKit |
+| --- | --- |
+| `EnhancedPlayerView(player)` | `EnhancedPlayerViewController(player:)` |
+| `EnhancedVideoView(player, publishesNowPlaying:)` | `EnhancedVideoViewController(player:publishesNowPlaying:)` |
+
+```swift
+let player = EnhancedPlayer()
+player.load(media, startTime: .seconds(120))
+player.play()
+present(EnhancedPlayerViewController(player: player), animated: true)
+```
+
+Present the controller, push it, make it a window's root or add it as a child. Appearing opens the loaded media. The session ends when the controller, or a container it is in, is dismissed, popped or removed from its parent, and at the latest when it is deallocated. Covering it with another controller or switching tabs doesn't end or pause it; call `pause()` or `stop()` for that. On iOS, a presented controller has no close button of its own; add one, or push it.
+
+For custom controls, put them over an `EnhancedVideoViewController`, either as subviews of its `view` or in a controller it is a child of. `withObservationTracking` keeps them up to date:
+
+```swift
+final class MovieViewController: UIViewController {
+    private let player = EnhancedPlayer()
+    private let playButton = UIButton(type: .system)
+    private let progress = UIProgressView()
+
+    init(media: EnhancedMedia) {
+        super.init(nibName: nil, bundle: nil)
+        player.load(media)
+        player.play()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        let video = EnhancedVideoViewController(player: player)
+        addChild(video)
+        video.view.frame = view.bounds
+        video.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(video.view)
+        video.didMove(toParent: self)
+
+        playButton.addAction(UIAction { [player] _ in player.togglePlayPause() }, for: .primaryActionTriggered)
+        // Add and lay out playButton and progress here.
+        updateControls()
+    }
+
+    private func updateControls() {
+        withObservationTracking {
+            playButton.setImage(UIImage(systemName: player.isPaused ? "play.fill" : "pause.fill"), for: .normal)
+            progress.progress = Float(min(1, player.currentTime / (player.duration ?? .seconds(1))))
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.updateControls() }
+        }
+    }
+}
+```
+
+From tvOS and iOS 26, UIKit tracks observable properties by itself: read them in `updateProperties()` instead. Focus and the Siri Remote are the controls' job, through the focus engine, gesture recognizers and `pressesBegan(_:with:)`.
+
+To choose tracks before playback starts, await the load in a `Task`, as in SwiftUI. If the controller is removed before the file is open, the load throws `CancellationError`.
 
 ### Details
 
