@@ -4,6 +4,7 @@ import SwiftUI
 import UIKit
 
 /// Shows an `EnhancedPlayer` with the system player controls, the way `VideoPlayer` shows an `AVPlayer`.
+/// `EnhancedVideoView` shows it without any, for an app that draws its own.
 ///
 /// ```swift
 /// EnhancedPlayerView(player)
@@ -52,7 +53,7 @@ private struct PlayerRepresentable: UIViewControllerRepresentable {
 /// it is on screen. Its window is what display matching needs, and its overlay is where PGS
 /// and ASS subtitles are drawn.
 @MainActor
-final class PlayerHostViewController: UIViewController {
+final class PlayerHostViewController: UIViewController, PlayerHost {
     let playerViewController = AVPlayerViewController()
     private var player: EnhancedPlayer
     #if os(tvOS)
@@ -93,6 +94,21 @@ final class PlayerHostViewController: UIViewController {
         menuGuardRecognizer.addTarget(self, action: #selector(handleGuardedMenuPress))
         menuGuardRecognizer.delegate = self
         view.addGestureRecognizer(menuGuardRecognizer)
+        #endif
+    }
+
+    var playerView: UIView { playerViewController.view }
+    var overlayView: UIView? { playerViewController.contentOverlayView }
+    var hasSystemControls: Bool { true }
+    var publishesNowPlaying: Bool { false }
+
+    func setPlayer(_ player: AVPlayer?) {
+        playerViewController.player = player
+    }
+
+    func setMenuSubtitleLanguages(_ languages: [String]?) {
+        #if os(tvOS)
+        playerViewController.allowedSubtitleOptionLanguages = languages
         #endif
     }
 

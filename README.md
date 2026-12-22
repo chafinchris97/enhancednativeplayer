@@ -35,12 +35,67 @@ struct MovieView: View {
 The API has three parts, like `AVPlayer`, its media and `VideoPlayer`:
 
 - **`EnhancedMedia`** is what to play: the URL and its headers, what the info panel and Now Playing show (`title`, `subtitle`, `description`, `artwork`, `genre`, `contentRating`, `releaseDate`), `chapters` to replace the file's own (`[]` for none; they show in the tvOS transport bar, iOS has no chapter UI; one without an image gets a picture from the video), external `subtitles` and `trickplay` thumbnails. Everything but the URL is optional, and all of it is fixed for one load.
-- **`EnhancedPlayer`** plays it. `EnhancedPlayer(configuration:)` takes the engine tuning. `load(_:startTime:)` takes an `EnhancedMedia` or a bare URL; from synchronous code it returns at once, and in async code it returns once the file is open, with the duration, chapters and track lists known and playback not yet started. Then `play()`, `pause()`, `seek(to:)` and `stop()`. Observable: `status`, `error`, `currentMedia`, `currentTime`, `duration`, `chapters`, `audioTracks` and `subtitleTracks` (`MediaTrack` values: `index`, `name`, `language`, `isForced`, `isExternal`), and the settable `selectedAudioTrack` and `selectedSubtitleTrack` (nil turns subtitles off; a forced track for the audio's language still shows; the menu doesn't list forced tracks, but they can be set here). `avPlayer` is there for observing.
-- **`EnhancedPlayerView(player)`** shows a player with the system controls.
+- **`EnhancedPlayer`** plays it. `EnhancedPlayer(configuration:)` takes the engine tuning. `load(_:startTime:)` takes an `EnhancedMedia` or a bare URL; from synchronous code it returns at once, and in async code it returns once the file is open, with the duration, chapters and track lists known and playback not yet started. Then `play()`, `pause()`, `togglePlayPause()`, `seek(to:precision:)`, `skip(by:)` and `stop()`. Observable: `status`, `isPaused`, `error`, `currentMedia`, `currentTime`, `bufferedTime`, `duration`, `chapters`, `audioTracks` and `subtitleTracks` (`MediaTrack` values: `index`, `name`, `language`, `isForced`, `isExternal`), and the settable `selectedAudioTrack` and `selectedSubtitleTrack` (nil turns subtitles off; a forced track for the audio's language still shows; the menu doesn't list forced tracks, but they can be set here). `avPlayer` is there for observing.
+- **`EnhancedPlayerView(player)`** shows a player with the system controls. **`EnhancedVideoView(player)`** shows only the picture and subtitles, without `AVPlayerViewController`, for [controls of your own](#custom-controls).
 
 Playback starts on the file's default tracks. Tracks selected after an awaited load returns, before `play()`, are what playback starts with; selected later, they switch at once. A seek before the file is open sets where playback starts.
 
 Showing the view opens the loaded media: probe, server, display matching, then playback once `play()` has been called. Removing the view ends the session wherever it was shown (a full-screen cover, a sheet, a navigation push): the display mode resets, the server stops and the cache is deleted. The player keeps the media, its position and its tracks, so showing it again resumes. Loading other media ends the current session and, while the view is showing, opens the new one. Keep the player in `@State`: a player created anew each time the parent's body runs would start a new session each time. In UIKit, host the view in a `UIHostingController`.
+
+### Custom controls
+
+`EnhancedVideoView` plays everything `EnhancedPlayerView` does (engine-drawn video, PGS and ASS subtitles, the SDR fallback, display matching) and opens and ends the session the same way, but draws no controls, takes no focus and handles no remote button. Put your own over it and drive them from the player, which is `@Observable`:
+
+```swift
+struct MovieView: View {
+    @State private var player = EnhancedPlayer()
+    let media: EnhancedMedia
+
+    var body: some View {
+        EnhancedVideoView(player)
+            .ignoresSafeArea()
+            .overlay(alignment: .bottom) { Controls(player: player) }
+            .task(id: media) {
+                try? await player.load(media)
+                player.play()
+            }
+    }
+}
+
+struct Controls: View {
+    @Bindable var player: EnhancedPlayer
+
+    var body: some View {
+        HStack {
+            Button("Back", systemImage: "gobackward.10") { player.skip(by: .seconds(-10)) }
+            Button("Play", systemImage: player.isPaused ? "play.fill" : "pause.fill") { player.togglePlayPause() }
+            Button("Forward", systemImage: "goforward.10") { player.skip(by: .seconds(10)) }
+            ProgressView(value: min(1, player.currentTime / (player.duration ?? .seconds(1))))
+            Picker("Subtitles", selection: $player.selectedSubtitleTrack) {
+                Text("Off").tag(MediaTrack?.none)
+                ForEach(player.subtitleTracks) { Text($0.name).tag(Optional($0)) }
+            }
+        }
+    }
+}
+```
+
+| For | Use |
+| --- | --- |
+| Play / pause button | `isPaused`, `togglePlayPause()`. `isPaused` is false from `play()` on, also while loading |
+| Spinner, error, end | `status` (`.loading`, `.failed` with `error`, `.ended`). `play()` after the end starts over |
+| Scrubber | `currentTime`, `duration`, `bufferedTime`, `seek(to:precision:)`. `currentTime` holds a seek's target until the seek is done, so the scrubber doesn't jump back |
+| Scrubbing previews | `await thumbnail(at:)`: from the media's `trickplay` sheets, else made from the video |
+| Skip buttons | `skip(by:)`; quick presses add up |
+| Track menus | `audioTracks`, `subtitleTracks`, `selectedAudioTrack`, `selectedSubtitleTrack` |
+| Chapters | `chapters`, `image(for:)`, `seek(to: chapter.start)` |
+| Speed | `playbackRate` |
+
+`seek(to:)` is exact. Pass `precision: .fast` from a scrubber: it lands where the system controls would, which for AV1 the engine decodes is a nearby keyframe, so the picture shows at once.
+
+Without AVKit the player fills in Now Playing from the `EnhancedMedia` and answers its play, pause, skip and position commands itself; `EnhancedVideoView(player, publishesNowPlaying: false)` leaves both to the app. On tvOS the Siri Remote is the controls' job, through SwiftUI's `focusable()`, `onPlayPauseCommand`, `onMoveCommand` and `onExitCommand`. Picture in Picture and AVKit's info panel come only with `EnhancedPlayerView`.
+
+### Details
 
 Times are `Duration`s in the file's own timeline, which is also the clock a sidecar subtitle file or a server's chapter list uses. A track's `index` counts from 0 in file order. Subtitle tracks list external subtitles first, in the order they were passed, then the file's own tracks, the same order as the subtitle menu.
 

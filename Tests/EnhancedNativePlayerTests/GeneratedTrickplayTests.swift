@@ -697,6 +697,8 @@ struct GeneratedTrickplayTests {
         defer { rendition.stop() }
 
         let frag4 = try await rendition.fragment(4)
+        // What a custom scrubber gets is the same JPEG, bare.
+        #expect(try await rendition.still(4) == Boxes.children(of: frag4).last?.body)
         let top = Boxes.children(of: frag4)
         #expect(top.map(\.type) == ["moof", "mdat"])
         let image4 = try #require(CGImageSourceCreateWithData(top[1].body as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) })

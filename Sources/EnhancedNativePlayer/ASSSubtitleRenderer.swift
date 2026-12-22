@@ -496,7 +496,7 @@ final class ASSRenderEngine: @unchecked Sendable {
 import Logging
 import UIKit
 
-/// Draws the selected ASS track with libass in `AVPlayerViewController.contentOverlayView`,
+/// Draws the selected ASS track with libass in the host's `overlayView`,
 /// above the video and below the controls. The rendition's WebVTT segments are empty, so
 /// its selection in the player's menu only says what to draw here.
 ///

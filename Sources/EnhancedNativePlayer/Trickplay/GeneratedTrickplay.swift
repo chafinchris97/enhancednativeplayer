@@ -256,24 +256,28 @@ final class GeneratedTrickplayRendition: IFrameRendition, Sendable {
     }
 
     func fragment(_ index: Int) async throws -> Data {
-        guard (0..<entryCount).contains(index) else { throw EnhancedPlayerError.segmentOutOfRange(index) }
-        let slot = grid.slot(atFileSeconds: Double(index) + originSeconds)
-        let jpeg: Data
-        do {
-            jpeg = try await store.payload(forSlot: slot.index)
-        } catch let error where !(error is CancellationError) && !isSessionCancelled(error) {
-            // Never hand AVPlayer an HTTP 500 when we have a nearby cached still: a single 500
-            // on an I-frame segment makes AVPlayer abandon `iframe.m3u8` and freeze the preview.
-            if let fallback = store.nearestCachedPayload(toSlot: slot.index) {
-                jpeg = fallback
-            } else {
-                throw error
-            }
-        }
+        let jpeg = try await jpeg(index)
         let timescale = Double(MotionJPEGFragments.timescale)
         let start = startTime + UInt64(index) * UInt64(timescale)
         let duration = UInt32(max(1, (entryDuration(index) * timescale).rounded()))
         return MotionJPEGFragments.fragment(jpeg: jpeg, sequence: UInt32(index + 1), start: start, duration: duration)
+    }
+
+    func still(_ index: Int) async throws -> Data? { try await jpeg(index) }
+
+    private func jpeg(_ index: Int) async throws -> Data {
+        guard (0..<entryCount).contains(index) else { throw EnhancedPlayerError.segmentOutOfRange(index) }
+        let slot = grid.slot(atFileSeconds: Double(index) + originSeconds)
+        do {
+            return try await store.payload(forSlot: slot.index)
+        } catch let error where !(error is CancellationError) && !isSessionCancelled(error) {
+            // Never hand AVPlayer an HTTP 500 when we have a nearby cached still: a single 500
+            // on an I-frame segment makes AVPlayer abandon `iframe.m3u8` and freeze the preview.
+            if let fallback = store.nearestCachedPayload(toSlot: slot.index) {
+                return fallback
+            }
+            throw error
+        }
     }
 
     func wantsHarvest(keyframeTimestamp: Int64) -> Bool {

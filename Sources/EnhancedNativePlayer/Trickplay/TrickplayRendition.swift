@@ -20,6 +20,8 @@ protocol IFrameRendition: Sendable {
     func entryDuration(_ index: Int) -> Double
     func initSegmentData() async throws -> Data
     func fragment(_ index: Int) async throws -> Data
+    /// The JPEG `fragment(_:)` wraps, nil when it holds something else.
+    func still(_ index: Int) async throws -> Data?
     func prefetch(fromPlaylistSeconds seconds: Double)
     func stop()
     /// Whether `harvest(keyframeTimestamp:packetData:)` wants a copy of this keyframe's bytes.
@@ -31,6 +33,7 @@ protocol IFrameRendition: Sendable {
 }
 
 extension IFrameRendition {
+    func still(_ index: Int) async throws -> Data? { nil }
     func wantsHarvest(keyframeTimestamp: Int64) -> Bool { false }
     func harvest(keyframeTimestamp: Int64, packetData: Data) {}
     func harvest(playlistTicks: Int64, pixelBuffer: CVPixelBuffer) {}
@@ -127,13 +130,19 @@ final class TrickplayRendition: IFrameRendition, Sendable {
 
     /// `iframe_{index}.mp4`
     func fragment(_ index: Int) async throws -> Data {
-        guard (0..<entryCount).contains(index) else { throw EnhancedPlayerError.segmentOutOfRange(index) }
-        let (sheet, tile) = self.index.thumbnail(atFileSeconds: Double(index) + originSeconds)
-        let jpeg = try await tiles.jpeg(sheet: sheet, tile: tile)
+        let jpeg = try await jpeg(index)
         let timescale = Double(MotionJPEGFragments.timescale)
         let start = startTime + UInt64(index) * UInt64(timescale)
         let duration = UInt32(max(1, (entryDuration(index) * timescale).rounded()))
         return MotionJPEGFragments.fragment(jpeg: jpeg, sequence: UInt32(index + 1), start: start, duration: duration)
+    }
+
+    func still(_ index: Int) async throws -> Data? { try await jpeg(index) }
+
+    private func jpeg(_ index: Int) async throws -> Data {
+        guard (0..<entryCount).contains(index) else { throw EnhancedPlayerError.segmentOutOfRange(index) }
+        let (sheet, tile) = self.index.thumbnail(atFileSeconds: Double(index) + originSeconds)
+        return try await tiles.jpeg(sheet: sheet, tile: tile)
     }
 }
 

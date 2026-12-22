@@ -7,7 +7,8 @@ import Observation
 import UIKit
 
 /// Plays a remote MKV or MP4 through AVPlayer, remuxed to HLS on the fly. Show it with
-/// `EnhancedPlayerView`, the way `AVPlayer` is shown with `VideoPlayer`.
+/// `EnhancedPlayerView`, the way `AVPlayer` is shown with `VideoPlayer`, or with
+/// `EnhancedVideoView` and controls of your own.
 ///
 /// ```swift
 /// struct MovieView: View {
@@ -62,6 +63,17 @@ public final class EnhancedPlayer {
         case failed
     }
 
+    /// Where a seek lands.
+    public enum SeekPrecision: Sendable {
+        /// Exactly at the time asked for.
+        case exact
+        /// Where a seek in the system controls lands, for a scrubber or skip button: the same
+        /// as `exact`, except for AV1 the player decodes itself. That goes to a nearby
+        /// keyframe, if there is one, so the picture shows at once instead of after seconds of
+        /// decoding. A seek to a chapter's start stays exact.
+        case fast
+    }
+
     /// The AVPlayer underneath, for observing. Replacing its item breaks playback.
     public let avPlayer = AVPlayer()
     public private(set) var status: Status = .idle
@@ -69,7 +81,15 @@ public final class EnhancedPlayer {
     public private(set) var error: (any Error)?
     /// What was loaded last.
     public private(set) var currentMedia: EnhancedMedia?
+    /// Moves every half second during playback. A seek moves it to its target at once, and it
+    /// stays there until the seek is done, so a scrubber bound to it doesn't jump back.
     public private(set) var currentTime: Duration = .zero
+    /// Whether playback is paused, whoever paused it. False from `play()` on, also while
+    /// `status` is still `.loading`: this is what a play / pause button shows.
+    public private(set) var isPaused = true
+    /// How far ahead of `currentTime` is loaded without a gap, for a scrubber's buffer bar.
+    /// Nil when nothing is.
+    public private(set) var bufferedTime: Duration?
     /// Known once the file is open.
     public private(set) var duration: Duration?
     /// The chapters showing: the media's own if it has them, else the file's. Known once the file is open.
@@ -96,6 +116,22 @@ public final class EnhancedPlayer {
         set { selectSubtitle(newValue) }
     }
 
+    /// How fast it plays, 1 being normal. Kept across pauses, seeks and loads.
+    public var playbackRate: Float {
+        get {
+            access(keyPath: \.playbackRate)
+            return avPlayer.defaultRate
+        }
+        set {
+            guard newValue.isFinite, newValue > 0 else {
+                log(.player).warning("Playback rate \(newValue) ignored: it must be above 0")
+                return
+            }
+            withMutation(keyPath: \.playbackRate) { avPlayer.defaultRate = newValue }
+            if isReady, avPlayer.timeControlStatus != .paused { avPlayer.rate = newValue }
+        }
+    }
+
     private var audioSelection: MediaTrack?
     private var subtitleSelection: MediaTrack?
 
@@ -114,7 +150,7 @@ public final class EnhancedPlayer {
     private let sessionForCleanup = Mutex<EnhancedPlaybackSession?>(nil)
     @ObservationIgnored private let observerCleanup = Mutex(ObserverCleanupState())
 
-    @ObservationIgnored private weak var host: PlayerHostViewController?
+    @ObservationIgnored private weak var host: (any PlayerHost)?
     @ObservationIgnored private var session: EnhancedPlaybackSession?
     @ObservationIgnored private var startTask: Task<Void, Never>?
     @ObservationIgnored private var item: AVPlayerItem?
@@ -125,6 +161,10 @@ public final class EnhancedPlayer {
     /// Set once the current item's starting tracks and position are in place.
     @ObservationIgnored private var isReady = false
     @ObservationIgnored private var wantsToPlay = false
+    /// The last seek made through the API, until AVPlayer has done it or given it up.
+    @ObservationIgnored private var pendingSeek: UUID?
+    /// Runs Now Playing while the view has no system controls to do it.
+    @ObservationIgnored private var nowPlaying: NowPlaying?
     /// Where playback starts, in seconds of the file's timeline.
     @ObservationIgnored private var startPosition: TimeInterval?
     @ObservationIgnored private var startSelection = StartSelection()
@@ -158,14 +198,14 @@ public final class EnhancedPlayer {
     #endif
 
     // What the view shows around the playback.
-    @ObservationIgnored private var artworkCache: [Artwork: Data] = [:]
+    private var artworkCache: [Artwork: Data] = [:]
     @ObservationIgnored private var failedArtwork: Set<Artwork> = []
     @ObservationIgnored private var artworkLoads: [Artwork: Task<Void, Never>] = [:]
     @ObservationIgnored private var appliedMetadata: MetadataState?
     @ObservationIgnored private var appliedChapters: ChapterState?
     /// Pictures made from the video for chapters with none of their own, by chapter start.
     /// Kept for the loaded media, across its sessions.
-    @ObservationIgnored private var chapterPictures: [Duration: Data] = [:]
+    private var chapterPictures: [Duration: Data] = [:]
     /// Chapter starts a picture has been made for or is being made for, whether or not one came of it.
     @ObservationIgnored private var chapterPicturesAsked: Set<Duration> = []
     @ObservationIgnored private var chapterPictureRun: (id: UUID, token: CancellationToken)?
@@ -255,6 +295,7 @@ public final class EnhancedPlayer {
         startPosition = startTime.map { max(0, $0.timeInterval) }
         startSelection = StartSelection()
         wantsToPlay = false
+        isPaused = true
         status = .idle
         error = nil
         currentTime = startTime ?? .zero
@@ -330,32 +371,64 @@ public final class EnhancedPlayer {
 
     // MARK: Playback
 
-    /// Starts or resumes playback. Before the file is open, playback starts as soon as it can.
+    /// Starts or resumes playback, from the beginning once it has ended. Before the file is
+    /// open, playback starts as soon as it can.
     public func play() {
         log(.player).info("play()")
+        if status == .ended { seek(to: .zero) }
         wantsToPlay = true
+        isPaused = false
         if isReady { avPlayer.play() }
     }
 
     public func pause() {
         log(.player).info("pause() at \(String(format: "%.1f", currentTime.timeInterval)) s")
         wantsToPlay = false
+        isPaused = true
         if isReady { avPlayer.pause() }
         if status == .loading, !isReady { return }
         if status != .ended, status != .failed, status != .idle { status = .paused }
     }
 
+    /// Plays when paused, pauses when not.
+    public func togglePlayPause() {
+        if isPaused { play() } else { pause() }
+    }
+
+    /// Jumps by `offset`, back when it is negative, no further than the start or the end.
+    /// Skips made in quick succession add up.
+    public func skip(by offset: Duration) {
+        let target = max(.zero, currentTime + offset)
+        seek(to: duration.map { min($0, target) } ?? target, precision: .fast)
+    }
+
     /// Jumps to `time` in the file's timeline. Before playback starts, sets where it starts.
-    public func seek(to time: Duration) {
+    public func seek(to time: Duration, precision: SeekPrecision = .exact) {
         log(.player).info("seek(to: \(String(format: "%.3f", time.timeInterval)) s) from \(String(format: "%.1f", currentTime.timeInterval)) s")
+        let previous = currentTime
         currentTime = time
         let seconds = time.timeInterval
         guard isReady, let session else {
             startPosition = max(0, seconds)
             return
         }
-        let target = CMTime(seconds: max(0, seconds - session.originSeconds), preferredTimescale: 600)
-        avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        var target = CMTime(seconds: max(0, seconds - session.originSeconds), preferredTimescale: 600)
+        if precision == .fast {
+            let landing = seekTarget(afterUserNavigatedFrom: CMTime(seconds: max(0, previous.timeInterval - session.originSeconds), preferredTimescale: 600), to: target)
+            if landing != target {
+                target = landing
+                currentTime = .seconds(landing.seconds + session.originSeconds)
+            }
+        }
+        let id = UUID()
+        pendingSeek = id
+        avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.pendingSeek == id else { return }
+                self.pendingSeek = nil
+                if let item = self.item { self.updateBufferedTime(item) }
+            }
+        }
         if status == .ended { status = .paused }
     }
 
@@ -455,7 +528,36 @@ public final class EnhancedPlayer {
         }
     }
 
+    // MARK: Images
+
+    /// The picture to show at `time` while scrubbing: from the media's `trickplay` sheets, or
+    /// made from the video when it has none. It is made when asked for, so it can take as long
+    /// as reading a little of the file does. Cancel the calling task once the user has moved on.
+    ///
+    /// Nil before the file is open and when there is none, as for Dolby Vision profile 5
+    /// without trickplay sheets.
+    public func thumbnail(at time: Duration) async -> UIImage? {
+        guard let session else { return nil }
+        return await session.thumbnail(at: time).flatMap(UIImage.init)
+    }
+
+    /// The picture for one of `chapters`: its artwork, or one made from the video when it has
+    /// none that loads. Nil until it has arrived; a view reading this updates when it has. On
+    /// iOS, `EnhancedPlayerView` has no chapter list and makes none.
+    public func image(for chapter: Chapter) -> UIImage? {
+        (chapter.artwork.flatMap(artworkData) ?? chapterPictures[chapter.start]).flatMap(UIImage.init)
+    }
+
     // MARK: Presentation
+
+    /// Whether chapters show anywhere: AVKit lists them on tvOS only.
+    private var showsChapters: Bool {
+        #if os(tvOS)
+        true
+        #else
+        host?.hasSystemControls == false
+        #endif
+    }
 
     private struct MetadataState: Equatable {
         var metadata: PlayerMetadata?
@@ -482,14 +584,15 @@ public final class EnhancedPlayer {
         guard state != appliedMetadata else { return }
         appliedMetadata = state
         item.externalMetadata = metadata.map { MetadataItems.info($0, artwork: data) } ?? []
+        if nowPlaying != nil { item.nowPlayingInfo = NowPlaying.info(metadata, artwork: data) }
     }
 
     private func applyChapters(to item: AVPlayerItem) {
-        #if os(tvOS)
-        guard let session else { return }
+        guard showsChapters, let session else { return }
         let artworks = Set(chapters.compactMap(\.artwork))
         artworks.forEach(loadArtwork)
         if item.status == .readyToPlay { makeChapterPictures(session: session) }
+        #if os(tvOS)
         // Titles go up at once; images together once they have all arrived, not one by one.
         // While pictures are being made from the video, the list waits for them, so it never
         // shows without them.
@@ -590,12 +693,17 @@ public final class EnhancedPlayer {
     // MARK: View
 
     /// The view appeared: show the player there and start a session for the loaded media unless one is running.
-    func attach(_ host: PlayerHostViewController) {
+    func attach(_ host: any PlayerHost) {
         let previous = self.host
-        if let previous, previous !== host { previous.playerViewController.player = nil }
+        if let previous, previous !== host { previous.setPlayer(nil) }
         self.host = host
-        host.playerViewController.player = avPlayer
+        host.setPlayer(avPlayer)
         if previous !== host, let session, let item { installRenderers(session: session, item: item, recreate: true) }
+        if let item, (nowPlaying != nil) != host.publishesNowPlaying {
+            updateNowPlaying()
+            appliedMetadata = nil
+            applyPresentation(to: item)
+        }
         guard session == nil, startTask == nil, currentMedia != nil else { return }
         start()
     }
@@ -603,17 +711,36 @@ public final class EnhancedPlayer {
     /// The view is going away. Resets the display mode now, while the view is still on
     /// screen, and covers the window in black until the switch back starts, so the view
     /// underneath is not shown in the stream's mode first.
-    func willLeave(_ host: PlayerHostViewController) {
+    func willLeave(_ host: any PlayerHost) {
         guard self.host === host else { return }
         resetDisplay()
     }
 
     /// The view went away: end the session.
-    func detach(_ host: PlayerHostViewController) {
+    func detach(_ host: any PlayerHost) {
         guard self.host === host else { return }
         teardown()
-        host.playerViewController.player = nil
+        host.setPlayer(nil)
         self.host = nil
+    }
+
+    /// Runs Now Playing for as long as an item plays in a view that asks for it.
+    private func updateNowPlaying() {
+        guard item != nil, host?.publishesNowPlaying == true else {
+            nowPlaying?.stop()
+            nowPlaying = nil
+            return
+        }
+        guard nowPlaying == nil else { return }
+        nowPlaying = NowPlaying(player: avPlayer) { [weak self] command in
+            guard let self, let session = self.session else { return }
+            switch command {
+            case .play: self.play()
+            case .pause: self.pause()
+            case .skip(let seconds): self.skip(by: .seconds(seconds))
+            case .seek(let seconds): self.seek(to: .seconds(seconds + session.originSeconds), precision: .fast)
+            }
+        }
     }
 
     #if os(tvOS)
@@ -636,6 +763,7 @@ public final class EnhancedPlayer {
     private func start() {
         guard let media = currentMedia else { return }
         status = .loading
+        isPaused = !wantsToPlay
         error = nil
         logger[metadataKey: LogMetadata.session] = .string(LogMetadata.newSessionID())
         log(.player).notice("Opening \(media.url.lastPathComponent)\(startPosition.map { String(format: " at %.1f s", $0) } ?? "")")
@@ -692,6 +820,7 @@ public final class EnhancedPlayer {
     private func fail(_ error: any Error) {
         self.error = error
         status = .failed
+        isPaused = true
     }
 
     /// Ends the session and keeps the position for the next one.
@@ -729,6 +858,8 @@ public final class EnhancedPlayer {
         avPlayer.pause()
         avPlayer.replaceCurrentItem(with: nil)
         item = nil
+        isPaused = true
+        updateNowPlaying()
         pendingSubtitle = nil
         CaptionDisplayType.shared.restore(owner: captionOwner)
         appliedMetadata = nil
@@ -846,6 +977,7 @@ public final class EnhancedPlayer {
         // ahead than this.
         item.preferredForwardBufferDuration = 4
         self.item = item
+        updateNowPlaying()
         playsSDRMaster = master == session.sdrMasterPlaylistURL
         appliedMetadata = nil
         appliedChapters = nil
@@ -922,14 +1054,12 @@ public final class EnhancedPlayer {
             toneMapper = nil
         }
         guard let host else { return }
-        #if os(tvOS)
         // Takes the forced tracks out of the menu; nil lists everything.
-        host.playerViewController.allowedSubtitleOptionLanguages = session.hasForcedSubtitles ? session.menuSubtitleLanguages : nil
-        #endif
-        guard let overlay = host.playerViewController.contentOverlayView else { return }
+        host.setMenuSubtitleLanguages(session.hasForcedSubtitles ? session.menuSubtitleLanguages : nil)
+        guard let overlay = host.overlayView else { return }
         // The SDR master's video is relabeled HDR: shown tone mapped over AVPlayer's picture.
         if playsSDRMaster, let color = session.sdrMasterSourceColor {
-            let renderer = toneMapper ?? ToneMappedVideoRenderer(color: color, playerView: host.playerViewController.view, container: overlay, logger: log(.video))
+            let renderer = toneMapper ?? ToneMappedVideoRenderer(color: color, playerView: host.playerView, container: overlay, logger: log(.video))
             toneMapper = renderer
             renderer.attach(item: item)
         } else {
@@ -938,7 +1068,7 @@ public final class EnhancedPlayer {
         }
         if session.rendersVideo {
             // Below the subtitles: it puts itself at the bottom of the overlay.
-            let renderer = videoRenderer ?? RenderedVideoRenderer(session: session, playerView: host.playerViewController.view, container: overlay)
+            let renderer = videoRenderer ?? RenderedVideoRenderer(session: session, playerView: host.playerView, container: overlay)
             videoRenderer = renderer
             renderer.attach(item: item)
         }
@@ -978,9 +1108,7 @@ public final class EnhancedPlayer {
                     self.forcedSubtitles?.itemIsReady(item)
                     // The start position held for the SDR fallback; from here on, time moves.
                     if self.isReady { self.startPosition = nil }
-                    #if os(tvOS)
-                    self.makeChapterPictures(session: session)
-                    #endif
+                    if self.showsChapters { self.makeChapterPictures(session: session) }
                 case .failed:
                     // Its server was suspended with the app: the return reloads it.
                     if self.recovering { return }
@@ -999,6 +1127,9 @@ public final class EnhancedPlayer {
         })
         itemObservations.append(item.observe(\.tracks, options: [.new]) { [weak self] item, _ in
             Task { @MainActor [weak self] in self?.logVideoFormat(item, when: "tracks changed") }
+        })
+        itemObservations.append(item.observe(\.loadedTimeRanges, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor [weak self] in self?.updateBufferedTime(item) }
         })
         let center = NotificationCenter.default
         // Seeks, the player's own and scrubs in the transport bar alike.
@@ -1022,7 +1153,11 @@ public final class EnhancedPlayer {
             errorLogger.warning("AVPlayer error log: \(event.errorDomain.sanitizedForLog) \(event.errorStatusCode) \(comment) \(uri)")
         })
         itemObservers.append(center.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.status = .ended }
+            MainActor.assumeIsolated {
+                self?.status = .ended
+                // AVPlayer pauses only after this.
+                self?.isPaused = true
+            }
         })
         itemObservers.append(center.addObserver(forName: AVPlayerItem.mediaSelectionDidChangeNotification, object: item, queue: .main) { [weak self, weak item, weak session] _ in
             MainActor.assumeIsolated {
@@ -1033,6 +1168,8 @@ public final class EnhancedPlayer {
         let periodicObserver = avPlayer.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 2), queue: .main) { [weak self, weak session] time in
             MainActor.assumeIsolated {
                 guard let self, let session, self.isReady, time.isNumeric else { return }
+                // Until a seek is done, AVPlayer can still report where it was before.
+                guard self.pendingSeek == nil else { return }
                 self.currentTime = .seconds(time.seconds + session.originSeconds)
             }
         }
@@ -1080,6 +1217,8 @@ public final class EnhancedPlayer {
     }
 
     private func removeItemObservers() {
+        pendingSeek = nil
+        bufferedTime = nil
         itemObservations = []
         itemObservers.forEach { NotificationCenter.default.removeObserver($0) }
         itemObservers = []
@@ -1202,8 +1341,25 @@ public final class EnhancedPlayer {
         begin(session, master: master)
     }
 
+    private func updateBufferedTime(_ item: AVPlayerItem) {
+        guard self.item === item, let session else { return }
+        let now = currentTime.timeInterval - session.originSeconds
+        // Ranges a rounding error apart are one.
+        let end = item.loadedTimeRanges.map(\.timeRangeValue)
+            .sorted { $0.start < $1.start }
+            .reduce(nil as Double?) { end, range in
+                let reached = end ?? now
+                guard range.start.seconds <= reached + 0.1, range.end.seconds >= reached else { return end }
+                return range.end.seconds
+            }
+        let buffered = end.map { Duration.seconds($0 + session.originSeconds) }
+        if buffered != bufferedTime { bufferedTime = buffered }
+    }
+
     private func updateStatus() {
         guard item != nil, status != .failed else { return }
+        // Until then a paused AVPlayer only means it hasn't been started.
+        if isReady { isPaused = avPlayer.timeControlStatus == .paused }
         switch avPlayer.timeControlStatus {
         case .playing: status = .playing
         case .waitingToPlayAtSpecifiedRate: status = .loading

@@ -13,7 +13,7 @@ import Logging
 import QuartzCore
 import UIKit
 
-/// Draws the selected PGS track in `AVPlayerViewController.contentOverlayView`, which sits
+/// Draws the selected PGS track in the host's `overlayView`, which sits
 /// above the video and below the controls. HLS can't carry bitmaps, so a PGS rendition's
 /// segments are empty and its selection in the player's menu only says what to draw here.
 @MainActor

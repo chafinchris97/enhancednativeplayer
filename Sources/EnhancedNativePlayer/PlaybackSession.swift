@@ -422,6 +422,13 @@ final class EnhancedPlaybackSession: Sendable {
         }
     }
 
+    /// The scrubbing thumbnail at a time in the file's timeline, as a JPEG.
+    func thumbnail(at time: Duration) async -> Data? {
+        guard let trickplay = core.playlists.trickplay else { return nil }
+        let seconds = min(max(0, time.timeInterval - originSeconds), duration)
+        return try? await trickplay.still(min(Int(seconds), trickplay.entryCount - 1))
+    }
+
     /// Holds the first video segment of a seek until the player has decoded its frame; nil
     /// unless the player draws the video.
     var videoStartGate: VideoStartGate? { core.videoGate }

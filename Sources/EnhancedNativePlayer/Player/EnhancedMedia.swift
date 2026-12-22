@@ -30,7 +30,8 @@ public struct EnhancedMedia: Hashable, Sendable {
     public var releaseDate: Date?
 
     /// Replaces the file's own chapters, which show when this is nil. An empty array shows
-    /// no chapters. Shown in the tvOS transport bar; iOS has no chapter UI.
+    /// no chapters. `EnhancedPlayerView` shows them in the tvOS transport bar; on iOS it has no
+    /// chapter UI.
     public var chapters: [Chapter]?
     /// External subtitle files, listed before the file's own tracks.
     public var subtitles: [ExternalSubtitle]
